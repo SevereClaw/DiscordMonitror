@@ -2214,7 +2214,7 @@ class Worker(threading.Thread):
         self.sessions = []
         # вторая карточка — «Смотрит» (режим «обе карточки»)
         self.vipc, self.v_key, self.v_start, self.v_shown = None, None, None, False
-        self.v_note = ""
+        self.v_note, self.v_cover = "", ""
         # третья карточка — VPN из NekoBoxP3R
         self.nipc, self.n_key, self.n_shown, self.n_note, self.n_pid = None, None, False, "", None
 
@@ -2389,8 +2389,10 @@ class Worker(threading.Thread):
         if not track:
             self.hide_activity()
             if self.v_shown:
+                # в окне — ролик из карточки «Смотрит», а не пустое «—»
+                shown = dict(vid_card, cover_url=self.v_cover) if vid_card else None
                 self.status("live", ("Показываю видео" if self.cfg.get("multi") == "video"
-                                     else "Музыки нет") + self.v_note + self.n_note, None)
+                                     else "Музыки нет — показываю видео") + self.v_note + self.n_note, shown)
             elif cands and not main and visible:
                 self.status("idle", "Сейчас только видео — его карточка ниже" + (self.v_note + self.n_note))
             elif cands:
@@ -2605,8 +2607,11 @@ class Worker(threading.Thread):
             key = (track["src"], track["title"], track["artist"], track["playing"], thumb, bool(vinfo))
             seeked = track["length"] > 0 and self.v_start is not None and abs(start - self.v_start) > 3
             if key != self.v_key or seeked:
-                self.vipc.set_activity(build_video_activity(track, self.cfg, thumb))
+                act = build_video_activity(track, self.cfg, thumb)
+                self.vipc.set_activity(act)
                 self.v_key, self.v_start, self.v_shown = key, start, True
+                img = (act.get("assets") or {}).get("large_image") or ""
+                self.v_cover = img if img.startswith("http") else ""
             if vinfo:
                 pv = f"превью и ссылка ✓ ({vinfo.get('src')})"
             elif track["title"] in {k[0] for k in VIDEO_LINKS.busy}:
@@ -3503,6 +3508,7 @@ class App(tk.Tk):
     # ── прокрутка всего окна ──
     MIN_H = 380
     BAR_W = 8
+    MAX_W = 720            # на развёрнутом окне содержимое — колонкой по центру, а не во всю ширину
 
     def build_scroll(self):
         """Всё содержимое лежит в self.body внутри холста: если окно ниже содержимого,
@@ -3529,8 +3535,11 @@ class App(tk.Tk):
         need = self.body.winfo_reqheight()
         self.body_need = need
         h = max(need, view)                        # высокое окно — вкладка растягивается, как раньше
-        cv.itemconfigure(self.body_win, width=w, height=h)
+        bw = min(w, self.MAX_W)
+        cv.coords(self.body_win, (w - bw) // 2, 0)
+        cv.itemconfigure(self.body_win, width=bw, height=h)
         cv.configure(scrollregion=(0, 0, w, h))
+        self.draw_band(w)
         show = need > view + 1
         if show != self.bar_shown:
             self.bar_shown = show
@@ -3540,6 +3549,21 @@ class App(tk.Tk):
                 self.sbar.pack_forget()
                 cv.yview_moveto(0)
         self.draw_bar()
+
+    def draw_band(self, w):
+        """Шапка во всю ширину окна: полоса того же градиента за колонкой."""
+        cv = self.scroll_cv
+        if getattr(self, "band_w", None) == w:
+            return
+        self.band_w = w
+        cv.delete("band")
+        top, bot = _hex("#0f1b3d"), _hex(C["bg"])
+        for y in range(0, 80, 2):
+            t = y / 80
+            col = "#%02x%02x%02x" % tuple(int(a + (b - a) * t) for a, b in zip(top, bot))
+            cv.create_rectangle(0, y, w, y + 2, outline="", fill=col, tags="band")
+        cv.create_line(0, 79, w, 79, fill=C["line"], width=2, tags="band")
+        cv.tag_lower("band")
 
     def draw_bar(self):
         if not self.bar_shown:
@@ -3607,8 +3631,8 @@ class App(tk.Tk):
             t = y / h
             col = "#%02x%02x%02x" % tuple(int(a + (b - a) * t) for a, b in zip(top, bot))
             cv.create_rectangle(0, y, w, y + 2, outline="", fill=col)
-        for r, col in ((120, "#0c1531"), (92, "#0e1939"), (66, "#111e44")):   # «луна» справа
-            cv.create_oval(w - 70 - r, -40 - r, w - 70 + r, -40 + r, fill=col, outline="")
+        for r, col in ((70, "#0d1734"), (52, "#0f1b3e"), (36, "#122047")):   # «луна» справа, целиком в шапке
+            cv.create_oval(w - 110 - r, -6 - r, w - 110 + r, -6 + r, fill=col, outline="")
         for x in range(-60, w, 34):                     # тонкая штриховка
             cv.create_line(x, h, x + 46, 0, fill="#0d1734")
         for r, col in ((27, "#0f2150"), (19, "#153069")):
@@ -3650,6 +3674,10 @@ class App(tk.Tk):
         self.cover_cv.bind("<Button-1>", lambda e: self.open_cover_dialog())
         info = tk.Frame(main, bg=C["panel"])
         info.pack(side="left", fill="both", expand=True, padx=(14, 0))
+        info.bind("<Configure>", lambda e: (self.track_lbl.config(wraplength=max(200, e.width - 6)),
+                                            self.artist_lbl.config(wraplength=max(200, e.width - 6))))
+        box.bind("<Configure>", lambda e: (self.status_lbl.config(wraplength=max(300, e.width - 40)),
+                                           self.hk_hint.config(wraplength=max(300, e.width - 40))))
         self.track_lbl = tk.Label(info, text="—", bg=C["panel"], fg=C["cream"], cursor="hand2",
                                   font=(SERIF, 15), wraplength=390, justify="left", anchor="w")
         self.track_lbl.pack(fill="x")
@@ -3743,7 +3771,7 @@ class App(tk.Tk):
             self.track_lbl.config(text=track["title"])
             extra = "  ·  " + track["album"] if track.get("album") else ""
             self.artist_lbl.config(text=(track["artist"] or "Неизвестный исполнитель") + extra)
-            bits = [track.get("app") or ""]
+            bits = [("видео · " if is_video(track) else "") + (track.get("app") or "")]
             if track.get("plays"):
                 bits.append(track["plays"])
             self.app_lbl.config(text="  ·  ".join(b for b in bits if b))
@@ -3776,9 +3804,9 @@ class App(tk.Tk):
         if w < 20:
             return
         x0, x1, y = 5, w - 5, 7
-        cv.create_line(x0, y, x1, y, fill=C["line"], width=4, capstyle="round")
-        if not np:
+        if not np:                                   # ничего не играет — полосы нет
             return
+        cv.create_line(x0, y, x1, y, fill=C["line"], width=4, capstyle="round")
         fmt = lambda t: f"{int(t) // 60}:{int(t) % 60:02d}"
         if length > 0:
             xe = x0 + (x1 - x0) * (pos / length)

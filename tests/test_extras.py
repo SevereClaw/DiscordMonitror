@@ -123,5 +123,22 @@ while not w.q.empty():
     msg = w.q.get()
 check("невидимка на время — видно до скольки", " до " in msg["text"], True)
 
+# ── музыки нет, идёт видео: в окне — ролик с превью, а не пустое «—» ──
+vid = {"title": "Ролик", "artist": "Канал", "album": "", "src": "firefox", "app": "Firefox",
+       "playing": True, "time": 30, "length": 600, "via": "smtc"}
+vd.VIDEO_LINKS.cache[("Ролик", "Канал")] = {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                                            "thumb": "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg",
+                                            "src": "тест", "start_at": 0}
+cfg2 = dict(cfg, multi="video", client_id_video="223456789012345678")
+w2 = vd.Worker(cfg2, __import__("queue").Queue(), h, None)
+w2.collect = lambda: ([dict(vid)], False)
+w2.tick()
+msg = None
+while not w2.q.empty():
+    msg = w2.q.get()
+check("видео: в окне есть трек", (msg["track"] or {}).get("title"), "Ролик")
+check("видео: превью для окна", (msg["track"] or {}).get("cover_url"),
+      "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg")
+
 print("ИТОГ:", "ошибок нет" if not fails else f"ошибки: {fails}")
 sys.exit(1 if fails else 0)
