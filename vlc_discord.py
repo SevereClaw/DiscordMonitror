@@ -1685,6 +1685,22 @@ class YTMusic:
 YT_MUSIC = YTMusic()
 
 
+def share_text(track):
+    """Что скопировать другу: «Кино — Группа крови» и ссылка, если уже нашлась
+    (YouTube Music для музыки, сам ролик для видео). Новых поисков не запускает."""
+    title, artist = (track.get("title") or "").strip(), (track.get("artist") or "").strip()
+    if is_video(track):
+        line = f"{title} ({artist})" if artist and title else title or artist
+        with VIDEO_LINKS.lock:
+            hit = VIDEO_LINKS.cache.get((track.get("title") or "", track.get("artist") or ""))
+    else:
+        line = f"{artist} — {title}" if artist and title else title or artist
+        with YT_MUSIC.lock:
+            hit = YT_MUSIC.cache.get((artist.casefold(), title.casefold()))
+    url = (hit or {}).get("url")
+    return f"{line}\n{url}" if url and line else line
+
+
 SITE_NAMES = [("youtube.com", "YouTube"), ("youtu.be", "YouTube"), ("twitch.tv", "Twitch"),
               ("vkvideo.ru", "VK Видео"), ("vk.com", "VK Видео"), ("rutube.ru", "Rutube"),
               ("kick.com", "Kick"), ("netflix.com", "Netflix"), ("anilib", "AniLib"),
@@ -3518,12 +3534,14 @@ class App(tk.Tk):
                                    font=(SANS, 9), anchor="w", wraplength=300, justify="left")
         self.status_lbl.pack(side="left", padx=8, fill="x")
 
-        self.track_lbl = tk.Label(box, text="—", bg=C["panel"], fg=C["cream"],
+        self.track_lbl = tk.Label(box, text="—", bg=C["panel"], fg=C["cream"], cursor="hand2",
                                   font=(SERIF, 15, "bold"), wraplength=420, justify="left", anchor="w")
         self.track_lbl.pack(fill="x", pady=(10, 0))
-        self.artist_lbl = tk.Label(box, text="", bg=C["panel"], fg=C["glow"],
+        self.artist_lbl = tk.Label(box, text="", bg=C["panel"], fg=C["glow"], cursor="hand2",
                                    font=(SERIF, 11, "italic"), wraplength=420, justify="left", anchor="w")
         self.artist_lbl.pack(fill="x")
+        for w in (self.track_lbl, self.artist_lbl):      # клик по названию — скопировать трек
+            w.bind("<Button-1>", lambda e: self.copy_track())
 
         row = tk.Frame(box, bg=C["panel"])
         row.pack(fill="x", pady=(12, 0))
@@ -3544,6 +3562,13 @@ class App(tk.Tk):
         b.delete("all")
         b.create_polygon(8, 0, 110, 0, 102, 22, 0, 22, fill=col, outline=C["gold"])
         b.create_text(55, 11, text=label, fill=C["cream"], font=(SERIF, 9, "bold"))
+        if time.time() < self.flash_until:        # «Скопировано…» повисит пару секунд
+            return
+        self.status_lbl.config(text=text)
+
+    def flash(self, text, sec=4):
+        """Сообщение в строке состояния, которое рабочий поток не затрёт сразу."""
+        self.flash_until = time.time() + sec
         self.status_lbl.config(text=text)
 
     # ── вкладки ──
