@@ -3153,6 +3153,7 @@ class Tray:
             pystray.MenuItem(lambda it: app.update_menu_text(),
                              lambda i, it: q.put({"cmd": "check_update", "manual": True})),
             pystray.MenuItem("Что нового", lambda i, it: q.put({"cmd": "whats_new"})),
+            pystray.MenuItem("Итоги недели", lambda i, it: q.put({"cmd": "digest"})),
             pystray.MenuItem("Обновляться автоматически", lambda i, it: q.put({"cmd": "toggle_auto_update"}),
                              checked=lambda it: app.cfg.get("auto_update", True)),
             pystray.Menu.SEPARATOR,
@@ -3378,6 +3379,7 @@ class App(tk.Tk):
         self.after(200, self.poll)
         self.after(20000, self.update_tick)
         self.after(4000, self.check_whats_new)
+        self.after(15000, self.show_digest)
         self.register_hotkey(silent=True)
         self.tray = None
         if HAS_TRAY:
@@ -4005,7 +4007,14 @@ class App(tk.Tk):
         PButton(bot, "Last.fm…", self.open_lastfm).pack(side="left", fill="x", expand=True)
         self.lfm_lbl = tk.Label(box, text="", bg=C["panel"], fg=C["muted"], font=(SANS, 8), anchor="e")
         self.lfm_lbl.pack(fill="x", pady=(4, 0))
+        self.tg_digest = PToggle(box, "Итоги недели — уведомлением в начале недели",
+                                 self.cfg.get("week_digest", True), self.save_digest_opt)
+        self.tg_digest.pack(fill="x", pady=(4, 0))
         return outer
+
+    def save_digest_opt(self):
+        self.cfg["week_digest"] = self.tg_digest.value
+        save_cfg(self.cfg)
 
     def set_period(self, key):
         self.hist_period = key
@@ -4099,6 +4108,30 @@ class App(tk.Tk):
 
     def open_lastfm(self):
         LastFMDialog(self)
+
+    def show_digest(self, manual=False):
+        """Итоги прошлой недели: сами — один раз за неделю, из меню трея — когда попросишь."""
+        if not self.history:
+            return
+        _s, _u, week = last_week()
+        if not manual:
+            if not (self.tray and self.cfg.get("week_digest", True)) or self.cfg.get("digest_week") == week:
+                return
+            self.cfg["digest_week"] = week
+            save_cfg(self.cfg)
+        try:
+            text = week_digest(self.history)
+        except Exception:
+            text = None
+        if not text:
+            if manual:
+                text = "За прошлую неделю почти ничего не засчитано — итогов пока нет."
+            else:
+                return
+        if self.tray:
+            self.tray.notify(text)
+        else:
+            messagebox.showinfo(APP_NAME, text)
 
     def build_sources_tab(self, holder):
         outer, box = frame_box(holder, "Откуда брать музыку")
