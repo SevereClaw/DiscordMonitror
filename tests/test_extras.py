@@ -94,6 +94,10 @@ w.collect = lambda: ([dict(cur)], False)
 w.tick()
 check("играет — статус есть", FakeIPC.sent[-1] is not None, True)
 check("в статусе — который раз", FakeIPC.sent[-1]["state"], "Кино · в 6-й раз")
+last = None
+while not w.q.empty():
+    last = w.q.get()
+check("окну передаётся обложка (тут её нет — пусто)", last["track"].get("cover_url"), "")
 cur["playing"] = False
 w.tick()
 check("пауза — пока статус есть", FakeIPC.sent[-1] is not None, True)

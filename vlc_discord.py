@@ -1685,6 +1685,26 @@ class YTMusic:
 YT_MUSIC = YTMusic()
 
 
+def cover_thumb(url, size=92):
+    """Обложка для окна программы: скачать, обрезать до квадрата, скруглить углы."""
+    import io
+    from PIL import Image as PImage, ImageDraw
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0) MusicDiscord"})
+    with urllib.request.urlopen(req, timeout=8) as r:
+        data = r.read(6_000_000)
+    im = PImage.open(io.BytesIO(data)).convert("RGB")
+    w, h = im.size
+    side = min(w, h)
+    big = size * 4
+    im = im.crop(((w - side) // 2, (h - side) // 2, (w - side) // 2 + side, (h - side) // 2 + side))
+    im = im.resize((big, big), PImage.LANCZOS)
+    mask = PImage.new("L", (big, big), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, big - 1, big - 1), radius=12 * 4, fill=255)
+    out = PImage.new("RGB", (big, big), _hex(C["panel"]))
+    out.paste(im, (0, 0), mask)
+    return out.resize((size, size), PImage.LANCZOS)
+
+
 def share_text(track):
     """Что скопировать другу: «Кино — Группа крови» и ссылка, если уже нашлась
     (YouTube Music для музыки, сам ролик для видео). Новых поисков не запускает."""
@@ -2180,6 +2200,7 @@ class Worker(threading.Thread):
         self.hidden_until = 0          # невидимка на время: до какого момента (time.time), 0 — пока не выключат
         self.pause_key, self.pause_since = None, 0.0     # что стоит на паузе и с какого момента
         self.plays_cache = (None, "")  # {plays}: считается один раз за прослушивание
+        self.cover_url = ""            # обложка, которая сейчас в Discord (для окна программы)
         self.ipc = None
         self.shown = False
         self.last_key = None
@@ -2390,6 +2411,7 @@ class Worker(threading.Thread):
         if self.long_pause(track, now):
             self.hide_activity()
             mins = int(pause_limit(self.cfg) // 60)
+            track["cover_url"] = self.cover_url
             self.status("paused", f"На паузе дольше {mins} мин — убрал из статуса. "
                                   f"Включишь музыку — вернётся" + self.v_note + self.n_note, track)
             return
@@ -2452,10 +2474,14 @@ class Worker(threading.Thread):
         elif next_in is not None:
             self.wake_at = now + max(0.05, next_in)
         if key != self.last_key or seeked or lyric_due:
-            self.ipc.set_activity(build_activity(track, self.cfg, lyric))
+            act = build_activity(track, self.cfg, lyric)
+            self.ipc.set_activity(act)
+            img = (act.get("assets") or {}).get("large_image") or ""
+            self.cover_url = img if img.startswith("http") else ""
             self.shown, self.last_key, self.last_start = True, key, start
             self.last_src = track["src"]
             self.last_set, self.last_lyric = now, lyric
+        track["cover_url"] = self.cover_url
         note = " · без веб-интерфейса VLC" if track.get("via") == "title" else ""
         if self.last_lyric:
             note += f"\n♪ {self.last_lyric}"
@@ -2703,13 +2729,15 @@ def sync_autostart(cfg):
 
 
 # ───────────────────────── оформление ─────────────────────────
-# Палитра в духе меню Persona 2: ночная синева, бабочка, кремовый текст, алый акцент.
+# Ночная синева в духе Persona 3 Reload: глубокий синий фон, карточки, голубой акцент, бабочка.
 C = {
-    "bg": "#060a18", "panel": "#0d1430", "panel2": "#131c42", "line": "#2b3b7a",
-    "cream": "#efe5cc", "muted": "#8b93b6", "blue": "#3fa9f5", "glow": "#9fd8ff",
-    "red": "#c62a3e", "gold": "#c9a75a",
+    "bg": "#070b18", "panel": "#0e1529", "panel2": "#172039", "line": "#253152",
+    "cream": "#eaf0ff", "muted": "#8590b2", "blue": "#3fb6ff", "glow": "#a5d8ff",
+    "red": "#2f6bff", "gold": "#7ab8ff",            # red — главный акцент (кнопки, выбранное), gold — заголовки
+    "accent": "#2f6bff", "accent_h": "#4a82ff", "input": "#0a1022", "hover": "#202b4a",
+    "ok": "#35d39a", "warn": "#f2b33d", "err": "#ff5c75", "violet": "#8b7cff",
 }
-SERIF = "Palatino Linotype"
+SERIF = "Segoe UI Semibold"          # заголовки (раньше — Palatino)
 SANS = "Segoe UI"
 
 
@@ -2733,54 +2761,121 @@ def draw_butterfly(cv, cx, cy, s=1.0, fill=None, outline=None):
     cv.create_line(*P([(0, -8), (5, -17)]), fill=C["glow"])
 
 
+# ── сглаженные картинки (переключатели, плашки, обложка): рисуем в 4 раза крупнее и уменьшаем ──
+_UI_IMG = {}
+
+
+def _hex(c):
+    c = c.lstrip("#")
+    return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def ui_image(kind, on=False, bg=None, w=0, h=0, color=None, dot=None):
+    """Картинка для Tk: «switch» (тумблер), «radio», «pill» (плашка, dot — цветная точка слева),
+    «rrect» (скруглённый квадрат). None — если Pillow нет (тогда рисуем по-старому, текстом)."""
+    bg = bg or C["panel"]
+    key = (kind, on, bg, w, h, color, dot)
+    if key in _UI_IMG:
+        return _UI_IMG[key]
+    try:
+        from PIL import Image as PImage, ImageDraw, ImageTk
+    except Exception:
+        return None
+    k = 4
+    if kind == "switch":
+        w, h = 36, 20
+    elif kind == "radio":
+        w, h = 18, 18
+    im = PImage.new("RGB", (w * k, h * k), _hex(bg))
+    d = ImageDraw.Draw(im)
+    if kind == "switch":
+        d.rounded_rectangle((0, 0, w * k - 1, h * k - 1), radius=h * k // 2,
+                            fill=_hex(C["accent"] if on else C["line"]))
+        r = (h - 6) * k // 2
+        cx = (w - h // 2 - 0.5) * k if on else (h // 2 - 0.5) * k
+        cy = h * k // 2
+        d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=_hex("#ffffff" if on else "#9aa5c6"))
+    elif kind == "radio":
+        d.ellipse((k, k, (w - 1) * k, (h - 1) * k), outline=_hex(C["accent"] if on else C["muted"]),
+                  width=2 * k, fill=_hex(bg))
+        if on:
+            m = 5 * k
+            d.ellipse((m, m, w * k - m, h * k - m), fill=_hex(C["blue"]))
+    elif kind == "pill":
+        d.rounded_rectangle((0, 0, w * k - 1, h * k - 1), radius=h * k // 2, fill=_hex(color or C["line"]))
+        if dot:
+            cy, r = h * k // 2, 3 * k
+            d.ellipse((11 * k - r, cy - r, 11 * k + r, cy + r), fill=_hex(dot))
+    elif kind == "rrect":
+        d.rounded_rectangle((0, 0, w * k - 1, h * k - 1), radius=12 * k, fill=_hex(color or C["panel2"]))
+    im = im.resize((w, h), PImage.LANCZOS)
+    try:
+        img = ImageTk.PhotoImage(im)
+    except Exception:
+        return None
+    _UI_IMG[key] = img
+    return img
+
+
 class PButton(tk.Label):
-    """Кнопка-плашка: при наведении загорается синим."""
+    """Плоская кнопка; accent — главная (синяя). При наведении светлеет."""
     def __init__(self, master, text, command, accent=False, **kw):
-        self.base = C["red"] if accent else C["panel2"]
-        self.hover = "#e0435a" if accent else C["line"]
-        super().__init__(master, text=text, bg=self.base, fg=C["cream"], cursor="hand2",
-                         font=(SERIF, 11, "bold" if accent else "normal"), padx=12, pady=6,
-                         highlightthickness=1, highlightbackground=C["gold"] if accent else C["line"],
-                         **kw)
+        kw.setdefault("padx", 14)
+        kw.setdefault("pady", 7)
+        super().__init__(master, text=text, fg=C["cream"], cursor="hand2", highlightthickness=1, **kw)
         self.command = command
+        self.set_accent(accent)
         self.bind("<Enter>", lambda e: self.config(bg=self.hover))
         self.bind("<Leave>", lambda e: self.config(bg=self.base))
         self.bind("<Button-1>", lambda e: self.command())
 
     def set_accent(self, accent):
-        self.base = C["red"] if accent else C["panel2"]
-        self.hover = "#e0435a" if accent else C["line"]
-        self.config(bg=self.base, highlightbackground=C["gold"] if accent else C["line"])
+        self.base = C["accent"] if accent else C["panel2"]
+        self.hover = C["accent_h"] if accent else C["hover"]
+        self.config(bg=self.base, font=(SANS, 10, "bold") if accent else (SANS, 10),
+                    highlightbackground=C["accent"] if accent else C["line"])
 
 
 class PToggle(tk.Label):
-    """Переключатель с ромбиком ◆ / ◇."""
-    def __init__(self, master, text, value, on_change):
+    """Тумблер (или радиокнопка, radio=True) с подписью справа."""
+    def __init__(self, master, text, value, on_change, radio=False):
         super().__init__(master, bg=C["panel"], fg=C["cream"], font=(SANS, 10), cursor="hand2",
-                         anchor="w")
-        self.text, self.value, self.on_change = text, value, on_change
+                         anchor="w", compound="left", justify="left")
+        self.text, self.value, self.on_change, self.radio = text, value, on_change, radio
         self.render()
         self.bind("<Button-1>", self.flip)
 
     def render(self):
-        self.config(text=("◆  " if self.value else "◇  ") + self.text,
-                    fg=C["cream"] if self.value else C["muted"])
+        img = ui_image("radio" if self.radio else "switch", bool(self.value), self.cget("bg"))
+        fg = C["cream"] if self.value else C["muted"]
+        if img is not None:
+            self.config(image=img, text="  " + self.text.replace("\n", "\n  "), fg=fg)
+        else:
+            self.config(text=("◆  " if self.value else "◇  ") + self.text, fg=fg)
 
     def flip(self, _=None):
-        self.value = not self.value
+        self.value = True if self.radio else not self.value
         self.render()
         self.on_change()
 
 
+def section(master, text, pady=(12, 4)):
+    """Подзаголовок внутри карточки: голубая черта и мелкие заглавные."""
+    row = tk.Frame(master, bg=C["panel"])
+    row.pack(fill="x", pady=pady)
+    tk.Frame(row, bg=C["blue"], width=3, height=12).pack(side="left", padx=(0, 7))
+    lbl = tk.Label(row, text=text.upper(), bg=C["panel"], fg=C["gold"], font=(SANS, 8, "bold"))
+    lbl.pack(side="left")
+    return row
+
+
 def frame_box(master, title):
-    """Панель с заголовком-плашкой и двойной рамкой, как окна меню."""
+    """Карточка: тёмная панель с тонкой рамкой и заголовком."""
     outer = tk.Frame(master, bg=C["line"], padx=1, pady=1)
-    inner = tk.Frame(outer, bg=C["panel"], padx=12, pady=10,
-                     highlightthickness=1, highlightbackground=C["bg"])
+    inner = tk.Frame(outer, bg=C["panel"], padx=16, pady=12)
     inner.pack(fill="both", expand=True)
     if title:
-        tk.Label(inner, text=title.upper(), bg=C["panel"], fg=C["gold"],
-                 font=(SERIF, 9, "bold")).pack(anchor="w", pady=(0, 6))
+        section(inner, title, pady=(0, 8))
     return outer, inner
 
 
@@ -3328,10 +3423,10 @@ def upload_permanent(path):
 # ───────────────────────── интерфейс ─────────────────────────
 class App(tk.Tk):
     STATES = {
-        "live": ("В ЭФИРЕ", C["red"]), "paused": ("ПАУЗА", C["gold"]),
-        "hidden": ("СКРЫТО", "#5b4a8c"), "idle": ("ТИШИНА", C["line"]),
-        "error": ("ОШИБКА", "#7a1f2b"), "off": ("ВЫКЛ", C["line"]),
-        "wait": ("ЖДУ…", "#2c5a8a"),
+        "live": ("В ЭФИРЕ", C["ok"]), "paused": ("ПАУЗА", C["warn"]),
+        "hidden": ("СКРЫТО", C["violet"]), "idle": ("ТИШИНА", C["muted"]),
+        "error": ("ОШИБКА", C["err"]), "off": ("ВЫКЛ", C["muted"]),
+        "wait": ("ЖДУ…", C["blue"]),
     }
 
     def __init__(self):
@@ -3362,8 +3457,8 @@ class App(tk.Tk):
         except (TypeError, ValueError):
             want = 790
         h = max(self.MIN_H, min(want, self.winfo_screenheight() - 90))
-        self.geometry(f"540x{h}")
-        self.minsize(540, self.MIN_H)
+        self.geometry(f"580x{h}")
+        self.minsize(560, self.MIN_H)
         try:
             self.iconbitmap(resource("icon.ico"))
         except Exception:
@@ -3498,7 +3593,7 @@ class App(tk.Tk):
 
     # ── шапка ──
     def build_header(self):
-        cv = tk.Canvas(self.body, height=92, bg=C["bg"], highlightthickness=0)
+        cv = tk.Canvas(self.body, height=80, bg=C["bg"], highlightthickness=0)
         cv.pack(fill="x")
         self.header = cv
         cv.bind("<Configure>", lambda e: self.draw_header())
@@ -3506,44 +3601,71 @@ class App(tk.Tk):
     def draw_header(self):
         cv = self.header
         cv.delete("all")
-        w = cv.winfo_width()
-        for i in range(12):                         # мягкий градиент сверху
-            shade = 0x06 + i
-            cv.create_rectangle(0, i * 8, w, i * 8 + 8, outline="",
-                                fill=f"#{shade:02x}{shade + 4:02x}{min(0x18 + i * 3, 0x3a):02x}")
-        for x in range(-40, w, 26):                  # тонкая диагональная штриховка
-            cv.create_line(x, 92, x + 60, 0, fill="#0f1838")
-        for r, col in ((34, "#0c1a3e"), (24, "#11265a")):
-            cv.create_oval(52 - r, 46 - r, 52 + r, 46 + r, fill=col, outline="")
-        draw_butterfly(cv, 52, 46, 1.15)
-        cv.create_text(96, 30, text="MUSIC  →  DISCORD", anchor="w", fill=C["cream"],
-                       font=(SERIF, 20, "bold italic"))
-        cv.create_text(98, 58, text="the music you hear tonight, shown to everyone",
-                       anchor="w", fill=C["muted"], font=(SERIF, 9, "italic"))
-        cv.create_line(0, 89, w, 89, fill=C["gold"])
-        cv.create_line(0, 91, w, 91, fill=C["line"])
+        w, h = cv.winfo_width(), 80
+        top, bot = _hex("#0f1b3d"), _hex(C["bg"])
+        for y in range(0, h, 2):                        # градиент сверху вниз
+            t = y / h
+            col = "#%02x%02x%02x" % tuple(int(a + (b - a) * t) for a, b in zip(top, bot))
+            cv.create_rectangle(0, y, w, y + 2, outline="", fill=col)
+        for r, col in ((120, "#0c1531"), (92, "#0e1939"), (66, "#111e44")):   # «луна» справа
+            cv.create_oval(w - 70 - r, -40 - r, w - 70 + r, -40 + r, fill=col, outline="")
+        for x in range(-60, w, 34):                     # тонкая штриховка
+            cv.create_line(x, h, x + 46, 0, fill="#0d1734")
+        for r, col in ((27, "#0f2150"), (19, "#153069")):
+            cv.create_oval(44 - r, 40 - r, 44 + r, 40 + r, fill=col, outline="")
+        draw_butterfly(cv, 44, 40, 0.95)
+        cv.create_text(84, 30, text="Music → Discord", anchor="w", fill=C["cream"], font=(SERIF, 17))
+        cv.create_text(85, 54, text="the music you hear tonight, shown to everyone",
+                       anchor="w", fill=C["muted"], font=(SANS, 9))
+        if self.build:
+            cv.create_text(w - 18, 54, text=f"сборка {self.build}", anchor="e", fill=C["muted"], font=(SANS, 8))
+        a, b = _hex(C["blue"]), _hex(C["bg"])
+        steps = 40
+        for i in range(steps):                          # светящаяся линия снизу, гаснет вправо
+            t = i / steps
+            col = "#%02x%02x%02x" % tuple(int(x + (y - x) * t) for x, y in zip(a, b))
+            cv.create_line(w * i / steps, h - 1, w * (i + 1) / steps + 1, h - 1, fill=col, width=2)
 
-    # ── карточка «сейчас играет» ──
+    # ── карточка «сейчас звучит» ──
+    COVER = 92
+
     def build_now_playing(self):
-        outer, box = frame_box(self.body, "Сейчас звучит")
-        outer.pack(fill="x", padx=16, pady=(12, 6))
+        outer, box = frame_box(self.body, None)
+        outer.pack(fill="x", padx=16, pady=(12, 8))
 
-        badge_row = tk.Frame(box, bg=C["panel"])
-        badge_row.pack(fill="x")
-        self.badge = tk.Canvas(badge_row, width=110, height=22, bg=C["panel"], highlightthickness=0)
-        self.badge.pack(side="left")
-        self.status_lbl = tk.Label(badge_row, text="", bg=C["panel"], fg=C["muted"],
-                                   font=(SANS, 9), anchor="w", wraplength=300, justify="left")
-        self.status_lbl.pack(side="left", padx=8, fill="x")
+        head = tk.Frame(box, bg=C["panel"])
+        head.pack(fill="x")
+        section(head, "Сейчас звучит", pady=(0, 0)).pack(side="left")
+        self.badge = tk.Label(head, bg=C["panel"], fg=C["cream"], font=(SANS, 8, "bold"), compound="center")
+        self.badge.pack(side="right")
+        self.status_lbl = tk.Label(box, text="", bg=C["panel"], fg=C["muted"],
+                                   font=(SANS, 9), anchor="w", wraplength=500, justify="left")
+        self.status_lbl.pack(fill="x", pady=(6, 0))
 
-        self.track_lbl = tk.Label(box, text="—", bg=C["panel"], fg=C["cream"], cursor="hand2",
-                                  font=(SERIF, 15, "bold"), wraplength=420, justify="left", anchor="w")
-        self.track_lbl.pack(fill="x", pady=(10, 0))
-        self.artist_lbl = tk.Label(box, text="", bg=C["panel"], fg=C["glow"], cursor="hand2",
-                                   font=(SERIF, 11, "italic"), wraplength=420, justify="left", anchor="w")
-        self.artist_lbl.pack(fill="x")
+        main = tk.Frame(box, bg=C["panel"])
+        main.pack(fill="x", pady=(10, 0))
+        self.cover_cv = tk.Canvas(main, width=self.COVER, height=self.COVER, bg=C["panel"],
+                                  highlightthickness=0, cursor="hand2")
+        self.cover_cv.pack(side="left", anchor="n")
+        self.cover_cv.bind("<Button-1>", lambda e: self.open_cover_dialog())
+        info = tk.Frame(main, bg=C["panel"])
+        info.pack(side="left", fill="both", expand=True, padx=(14, 0))
+        self.track_lbl = tk.Label(info, text="—", bg=C["panel"], fg=C["cream"], cursor="hand2",
+                                  font=(SERIF, 15), wraplength=390, justify="left", anchor="w")
+        self.track_lbl.pack(fill="x")
+        self.artist_lbl = tk.Label(info, text="", bg=C["panel"], fg=C["glow"], cursor="hand2",
+                                   font=(SANS, 10), wraplength=390, justify="left", anchor="w")
+        self.artist_lbl.pack(fill="x", pady=(2, 0))
         for w in (self.track_lbl, self.artist_lbl):      # клик по названию — скопировать трек
             w.bind("<Button-1>", lambda e: self.copy_track())
+        self.app_lbl = tk.Label(info, text="", bg=C["panel"], fg=C["muted"], font=(SANS, 8), anchor="w")
+        self.app_lbl.pack(fill="x", pady=(6, 0))
+        self.prog_cv = tk.Canvas(info, height=26, bg=C["panel"], highlightthickness=0)
+        self.prog_cv.pack(fill="x", pady=(4, 0))
+        self.prog_cv.bind("<Configure>", lambda e: self.draw_progress(force=True))
+        self.np, self.prog_sig = None, None
+        self.cover_cache, self.cover_busy, self.cover_want = {}, set(), None
+        self.draw_cover(None)
 
         row = tk.Frame(box, bg=C["panel"])
         row.pack(fill="x", pady=(12, 0))
@@ -3552,18 +3674,129 @@ class App(tk.Tk):
         self.hide_btn = PButton(row, "◐  Невидимка", self.toggle_hidden)
         self.hide_btn.pack(side="left", fill="x", expand=True, padx=(0, 6))
         self.hide_btn.bind("<Button-3>", self.hide_menu)          # правый клик — на время
+        PButton(row, "📋  Копировать", self.copy_track).pack(side="left", padx=(0, 6))
         PButton(row, "🖼  Обложка", self.open_cover_dialog).pack(side="left")
         self.hk_hint = tk.Label(box, text="", bg=C["panel"], fg=C["muted"], font=(SANS, 8),
-                                wraplength=440, justify="right")
-        self.hk_hint.pack(anchor="e", pady=(4, 0))
+                                wraplength=500, justify="right")
+        self.hk_hint.pack(anchor="e", pady=(6, 0))
         self.update_hk_hint()
+
+    def draw_cover(self, img):
+        """Обложка в карточке; без картинки — заглушка с бабочкой."""
+        cv, n = self.cover_cv, self.COVER
+        cv.delete("all")
+        if img is not None:
+            cv.create_image(n // 2, n // 2, image=img)
+            return
+        ph = ui_image("rrect", w=n, h=n, color=C["panel2"])
+        if ph is not None:
+            cv.create_image(n // 2, n // 2, image=ph)
+        else:
+            cv.create_rectangle(0, 0, n - 1, n - 1, fill=C["panel2"], outline=C["line"])
+        draw_butterfly(cv, n // 2, n // 2, 0.9, fill="#1d3a78", outline="#2c56a8")
+
+    def show_cover(self, url):
+        """Подгрузить обложку текущего трека (в фоне) и показать."""
+        if url == self.cover_want:
+            return
+        self.cover_want = url
+        if not url:
+            self.draw_cover(None)
+            return
+        if url in self.cover_cache:
+            self.draw_cover(self.cover_cache[url])
+            return
+        self.draw_cover(None)
+        if url in self.cover_busy:
+            return
+        self.cover_busy.add(url)
+
+        def work():
+            try:
+                img = cover_thumb(url, self.COVER)
+            except Exception:
+                img = None
+            self.q.put({"cmd": "cover_img", "url": url, "img": img})
+        threading.Thread(target=work, daemon=True).start()
+
+    def got_cover(self, url, img):
+        self.cover_busy.discard(url)
+        photo = None
+        if img is not None:
+            try:
+                from PIL import ImageTk
+                photo = ImageTk.PhotoImage(img)
+            except Exception:
+                photo = None
+        if len(self.cover_cache) > 40:                     # не копим; показанную оставляем
+            keep = self.cover_cache.get(self.cover_want)
+            self.cover_cache.clear()
+            if keep is not None:
+                self.cover_cache[self.cover_want] = keep
+        self.cover_cache[url] = photo
+        if url == self.cover_want:
+            self.draw_cover(photo)
+
+    def set_now(self, track):
+        """Карточка «Сейчас звучит»: название, исполнитель, плеер, обложка, полоса времени."""
+        if track:
+            self.track_lbl.config(text=track["title"])
+            extra = "  ·  " + track["album"] if track.get("album") else ""
+            self.artist_lbl.config(text=(track["artist"] or "Неизвестный исполнитель") + extra)
+            bits = [track.get("app") or ""]
+            if track.get("plays"):
+                bits.append(track["plays"])
+            self.app_lbl.config(text="  ·  ".join(b for b in bits if b))
+            self.np = {"time": track.get("time") or 0, "length": track.get("length") or 0,
+                       "playing": track.get("playing"), "at": time.monotonic()}
+            self.show_cover(track.get("cover_url") or "")
+        else:
+            self.track_lbl.config(text="—")
+            self.artist_lbl.config(text="")
+            self.app_lbl.config(text="")
+            self.np = None
+            self.show_cover("")
+        self.draw_progress()
+
+    def draw_progress(self, force=False):
+        cv = self.prog_cv
+        np = self.np
+        pos = length = 0
+        if np:
+            length = np["length"]
+            pos = np["time"] + (time.monotonic() - np["at"] if np["playing"] else 0)
+            if length > 0:
+                pos = min(pos, length)
+        sig = (bool(np), int(pos), length, cv.winfo_width())
+        if sig == self.prog_sig and not force:
+            return
+        self.prog_sig = sig
+        cv.delete("all")
+        w = cv.winfo_width()
+        if w < 20:
+            return
+        x0, x1, y = 5, w - 5, 7
+        cv.create_line(x0, y, x1, y, fill=C["line"], width=4, capstyle="round")
+        if not np:
+            return
+        fmt = lambda t: f"{int(t) // 60}:{int(t) % 60:02d}"
+        if length > 0:
+            xe = x0 + (x1 - x0) * (pos / length)
+            if xe > x0:
+                cv.create_line(x0, y, xe, y, fill=C["blue"] if np["playing"] else C["muted"],
+                               width=4, capstyle="round")
+            cv.create_oval(xe - 5, y - 5, xe + 5, y + 5, fill=C["cream"], outline="")
+            cv.create_text(x1, y + 13, text=fmt(length), anchor="e", fill=C["muted"], font=(SANS, 8))
+        cv.create_text(x0, y + 13, text=fmt(pos), anchor="w", fill=C["muted"], font=(SANS, 8))
 
     def set_state(self, state, text):
         label, col = self.STATES.get(state, self.STATES["off"])
-        b = self.badge
-        b.delete("all")
-        b.create_polygon(8, 0, 110, 0, 102, 22, 0, 22, fill=col, outline=C["gold"])
-        b.create_text(55, 11, text=label, fill=C["cream"], font=(SERIF, 9, "bold"))
+        tint = "#%02x%02x%02x" % tuple(int(p + (c - p) * 0.22) for p, c in zip(_hex(C["panel"]), _hex(col)))
+        img = ui_image("pill", w=100, h=22, color=tint, dot=col)
+        if img is not None:
+            self.badge.config(image=img, text="   " + label, fg=C["cream"])
+        else:
+            self.badge.config(image="", text="●  " + label, fg=col)
         if time.time() < self.flash_until:        # «Скопировано…» повисит пару секунд
             return
         self.status_lbl.config(text=text)
@@ -3575,17 +3808,26 @@ class App(tk.Tk):
 
     # ── вкладки ──
     def build_tabs(self):
-        bar = tk.Frame(self.body, bg=C["bg"])
-        bar.pack(fill="x", padx=16, pady=(6, 0))
+        """Вкладки — сегменты в одной плашке; выбранная залита синим."""
+        wrap = tk.Frame(self.body, bg=C["line"], padx=1, pady=1)
+        wrap.pack(fill="x", padx=16, pady=(4, 0))
+        bar = tk.Frame(wrap, bg=C["panel"], padx=3, pady=3)
+        bar.pack(fill="x")
         self.tab_btns, self.tabs = {}, {}
-        for key, title in (("main", "Главное"), ("status", "Статус"), ("buttons", "Вид"),
-                           ("sources", "Источники"), ("hide", "Скрытие"), ("history", "История")):
-            lbl = tk.Label(bar, text=title, bg=C["bg"], fg=C["muted"], font=(SERIF, 10),
-                           padx=9, pady=4, cursor="hand2")
-            lbl.pack(side="left")
+        self.active_tab = ""
+        tabs = (("main", "Главное"), ("status", "Статус"), ("buttons", "Вид"),
+                ("sources", "Источники"), ("hide", "Скрытие"), ("history", "История"))
+        for i, (key, title) in enumerate(tabs):
+            lbl = tk.Label(bar, text=title, bg=C["panel"], fg=C["muted"], font=(SANS, 10),
+                           padx=4, pady=5, cursor="hand2")
+            lbl.grid(row=0, column=i, sticky="nsew", padx=1)
+            bar.columnconfigure(i, weight=1, uniform="tab")
             lbl.bind("<Button-1>", lambda e, k=key: self.show_tab(k))
+            lbl.bind("<Enter>", lambda e, k=key: k != self.active_tab and self.tab_btns[k].config(
+                fg=C["cream"], bg=C["hover"]))
+            lbl.bind("<Leave>", lambda e, k=key: k != self.active_tab and self.tab_btns[k].config(
+                fg=C["muted"], bg=C["panel"]))
             self.tab_btns[key] = lbl
-        tk.Frame(self.body, bg=C["gold"], height=1).pack(fill="x", padx=16)
 
         holder = tk.Frame(self.body, bg=C["bg"])
         holder.pack(fill="both", expand=True, padx=16, pady=(8, 14))
@@ -3601,9 +3843,9 @@ class App(tk.Tk):
     def show_tab(self, key):
         for k, f in self.tabs.items():
             f.pack_forget()
-            self.tab_btns[k].config(fg=C["muted"], bg=C["bg"], font=(SERIF, 10))
+            self.tab_btns[k].config(fg=C["muted"], bg=C["panel"], font=(SANS, 10))
         self.tabs[key].pack(fill="both", expand=True)
-        self.tab_btns[key].config(fg=C["cream"], bg=C["panel2"], font=(SERIF, 10, "bold"))
+        self.tab_btns[key].config(fg="#ffffff", bg=C["accent"], font=(SANS, 10, "bold"))
         self.active_tab = key
         if key == "history":
             self.refresh_history()
@@ -3612,7 +3854,7 @@ class App(tk.Tk):
         self.after_idle(self.layout_scroll)
 
     def entry(self, master, var, width=22):
-        return tk.Entry(master, textvariable=var, width=width, font=(SANS, 10), bg=C["bg"],
+        return tk.Entry(master, textvariable=var, width=width, font=(SANS, 10), bg=C["input"],
                         fg=C["cream"], insertbackground=C["glow"], relief="flat",
                         highlightthickness=1, highlightbackground=C["line"], highlightcolor=C["blue"])
 
@@ -3644,7 +3886,7 @@ class App(tk.Tk):
                  font=(SANS, 10)).pack(side="left")
         self.delay_var = tk.StringVar(value=str(self.cfg.get("show_delay", 10)))
         sp = tk.Spinbox(drow, from_=0, to=60, width=4, textvariable=self.delay_var, font=(SANS, 10),
-                        bg=C["bg"], fg=C["cream"], buttonbackground=C["panel2"], relief="flat",
+                        bg=C["input"], fg=C["cream"], buttonbackground=C["panel2"], relief="flat",
                         insertbackground=C["glow"], highlightthickness=1, highlightbackground=C["line"],
                         command=self.save_delay)
         sp.pack(side="left", padx=6)
@@ -3657,21 +3899,20 @@ class App(tk.Tk):
                  font=(SANS, 10)).pack(side="left")
         self.pause_var = tk.StringVar(value=str(self.cfg.get("pause_hide_min", 10)))
         sp = tk.Spinbox(prow, from_=0, to=240, width=4, textvariable=self.pause_var, font=(SANS, 10),
-                        bg=C["bg"], fg=C["cream"], buttonbackground=C["panel2"], relief="flat",
+                        bg=C["input"], fg=C["cream"], buttonbackground=C["panel2"], relief="flat",
                         insertbackground=C["glow"], highlightthickness=1, highlightbackground=C["line"],
                         command=self.save_pause_hide)
         sp.pack(side="left", padx=6)
         sp.bind("<KeyRelease>", lambda e: self.save_pause_hide())
         tk.Label(prow, text="мин   (0 — никогда)", bg=C["panel"], fg=C["muted"], font=(SANS, 9)).pack(side="left")
 
-        tk.Frame(box, bg=C["line"], height=1).pack(fill="x", pady=10)
-        tk.Label(box, text="ТЕКСТ ПЕСНИ В СТАТУСЕ", bg=C["panel"], fg=C["gold"],
-                 font=(SERIF, 9, "bold")).pack(anchor="w")
+        tk.Frame(box, bg=C["line"], height=1).pack(fill="x", pady=(12, 0))
+        section(box, "ТЕКСТ ПЕСНИ В СТАТУСЕ")
         lrow = tk.Frame(box, bg=C["panel"])
         lrow.pack(fill="x", pady=(4, 0))
         self.lyr_toggles = {}
         for key, text in (("off", "Выкл"), ("state", "Вместо строки 2"), ("details", "Вместо строки 1")):
-            t = PToggle(lrow, text, self.cfg.get("lyrics", "off") == key, lambda k=key: self.set_lyrics(k))
+            t = PToggle(lrow, text, self.cfg.get("lyrics", "off") == key, lambda k=key: self.set_lyrics(k), radio=True)
             t.pack(side="left", padx=(0, 14))
             self.lyr_toggles[key] = t
         tk.Label(box, text="Строчки с lrclib.net. Discord меняет статус не чаще раза в ~4 с, "
@@ -3697,21 +3938,25 @@ class App(tk.Tk):
         for i in range(2):
             row = tk.Frame(box, bg=C["panel"])
             row.pack(fill="x", pady=(10 if i == 0 else 4, 0))
-            tk.Label(row, text=("Ⅰ" if i == 0 else "Ⅱ"), bg=C["panel"], fg=C["gold"],
-                     font=(SERIF, 13, "bold"), width=3).pack(side="left")
+            tk.Label(row, text=str(i + 1), bg=C["panel"], fg=C["gold"],
+                     font=(SANS, 11, "bold"), width=3).pack(side="left")
             var = tk.StringVar(value=BUTTONS.get(cur[i], BUTTONS["none"])[0])
             om = tk.OptionMenu(row, var, *names, command=lambda _: self.save_buttons())
-            om.config(bg=C["panel2"], fg=C["cream"], activebackground=C["line"],
-                      activeforeground=C["cream"], font=(SANS, 10), relief="flat",
-                      highlightthickness=1, highlightbackground=C["line"], width=24, anchor="w")
+            om.config(bg=C["panel2"], fg=C["cream"], activebackground=C["hover"],
+                      activeforeground=C["cream"], font=(SANS, 10), relief="flat", indicatoron=False,
+                      highlightthickness=1, highlightbackground=C["line"], width=24, anchor="w",
+                      padx=10, pady=5, cursor="hand2")
             om["menu"].config(bg=C["panel2"], fg=C["cream"], activebackground=C["blue"],
                               activeforeground=C["bg"], font=(SANS, 10))
             om.pack(side="left", fill="x", expand=True)
+            arrow = tk.Label(row, text="▾", bg=C["panel2"], fg=C["muted"], font=(SANS, 10), padx=8,
+                             highlightthickness=1, highlightbackground=C["line"], cursor="hand2")
+            arrow.pack(side="left", fill="y")
+            arrow.bind("<Button-1>", lambda e, w=om: w.event_generate("<Button-1>"))
             self.btn_vars.append(var)
 
-        tk.Frame(box, bg=C["line"], height=1).pack(fill="x", pady=12)
-        tk.Label(box, text="КАРТИНКА, ЕСЛИ ОБЛОЖКА НЕ НАШЛАСЬ", bg=C["panel"], fg=C["gold"],
-                 font=(SERIF, 9, "bold")).pack(anchor="w")
+        tk.Frame(box, bg=C["line"], height=1).pack(fill="x", pady=(12, 0))
+        section(box, "КАРТИНКА, ЕСЛИ ОБЛОЖКА НЕ НАШЛАСЬ")
         row = tk.Frame(box, bg=C["panel"])
         row.pack(fill="x", pady=(6, 0))
         self.fb_var = tk.StringVar(value=self.cfg.get("fallback_image", ""))
@@ -3724,13 +3969,14 @@ class App(tk.Tk):
         tk.Frame(box, bg=C["line"], height=1).pack(fill="x", pady=12)
         head = tk.Frame(box, bg=C["panel"])
         head.pack(fill="x")
+        tk.Frame(head, bg=C["blue"], width=3, height=12).pack(side="left", padx=(0, 7))
         tk.Label(head, text="ЗНАЧОК В УГЛУ ОБЛОЖКИ", bg=C["panel"], fg=C["gold"],
-                 font=(SERIF, 9, "bold")).pack(side="left")
+                 font=(SANS, 8, "bold")).pack(side="left")
         PButton(head, "?", self.help_icons).pack(side="right")
         self.badge_toggles = {}
         for key, text in (("none", "Без значка"), ("logo", "Мой логотип"),
                           ("app", "Значок приложения, где играет (Spotify, VLC…)")):
-            t = PToggle(box, text, self.cfg.get("badge") == key, lambda k=key: self.set_badge(k))
+            t = PToggle(box, text, self.cfg.get("badge") == key, lambda k=key: self.set_badge(k), radio=True)
             t.pack(fill="x", pady=1)
             self.badge_toggles[key] = t
         row = tk.Frame(box, bg=C["panel"])
@@ -3754,7 +4000,7 @@ class App(tk.Tk):
         ("with_album", "С альбомом", "{title}", "{artist} · {album}", "{album}", "state"),
         ("with_app", "С названием плеера", "{title}", "{artist} · {app}", "{album}", "state"),
         ("fav", "С сердечком для любимых", "{fav} {title}", "{artist}", "{album}", "state"),
-        ("plays", "Со счётчиком прослушиваний", "{title}", "{artist} · {plays}", "{album}", "state"),
+        ("plays", "Со счётчиком", "{title}", "{artist} · {plays}", "{album}", "state"),
         ("minimal", "Только название", "{title}", "{app}", "{artist}", "details"),
     )
     LIST_LABELS = (("state", "нижнюю строку"), ("details", "верхнюю строку"), ("name", "имя приложения"))
@@ -3776,7 +4022,7 @@ class App(tk.Tk):
         self.preset_cards = {}
         t = self.sample_track()
         for i, (key, name, d, st, _lg, _ls) in enumerate(self.STATUS_PRESETS):
-            card = tk.Frame(grid, bg=C["panel2"], padx=10, pady=6, cursor="hand2",
+            card = tk.Frame(grid, bg=C["panel2"], padx=12, pady=8, cursor="hand2",
                             highlightthickness=1, highlightbackground=C["line"])
             card.grid(row=i // 2, column=i % 2, sticky="nsew", padx=(0 if i % 2 == 0 else 6, 0), pady=3)
             title = tk.Label(card, text=name, bg=C["panel2"], fg=C["cream"], font=(SANS, 10, "bold"),
@@ -3788,11 +4034,10 @@ class App(tk.Tk):
             for w in (card, title, ex):
                 w.bind("<Button-1>", lambda e, k=key: self.apply_status_preset(k))
             self.preset_cards[key] = (card, title, ex)
-        grid.columnconfigure(0, weight=1)
-        grid.columnconfigure(1, weight=1)
+        grid.columnconfigure(0, weight=1, uniform="preset")
+        grid.columnconfigure(1, weight=1, uniform="preset")
 
-        tk.Label(box, text="ТАК УВИДЯТ ДРУЗЬЯ", bg=C["panel"], fg=C["gold"],
-                 font=(SERIF, 9, "bold")).pack(anchor="w", pady=(10, 4))
+        section(box, "ТАК УВИДЯТ ДРУЗЬЯ", pady=(12, 6))
         self.preview = tk.Frame(box, bg="#2b2d31", padx=10, pady=8)
         self.preview.pack(fill="x")
 
@@ -3831,7 +4076,7 @@ class App(tk.Tk):
         self.list_toggles = {}
         for key, text in self.LIST_LABELS:
             tg = PToggle(lrow, text, self.cfg.get("list_shows", "state") == key,
-                         lambda k=key: self.set_list_shows(k))
+                         lambda k=key: self.set_list_shows(k), radio=True)
             tg.pack(side="left", padx=(10, 0))
             self.list_toggles[key] = tg
         PButton(self.custom_box, "Сохранить свой вариант", self.save_templates, accent=True).pack(fill="x", pady=(8, 0))
@@ -3854,11 +4099,11 @@ class App(tk.Tk):
         for key, name, d, st, _lg, _ls in self.STATUS_PRESETS:
             card, title, ex = self.preset_cards[key]
             on = key == cur
-            bg = C["red"] if on else C["panel2"]
+            bg = "#14295e" if on else C["panel2"]
             for w in (card, title, ex):
                 w.config(bg=bg)
-            card.config(highlightbackground=C["gold"] if on else C["line"])
-            title.config(text=("◆ " if on else "") + name)
+            card.config(highlightbackground=C["blue"] if on else C["line"])
+            title.config(text=("✓  " if on else "") + name)
             ex.config(text=(render_tpl(d, t) or t["title"])[:38] + "\n" + (render_tpl(st, t) or "")[:38],
                       fg=C["cream"] if on else C["muted"])
         self.custom_btn.config(text=("▾ Свой вариант (выбран)" if cur == "custom" else "▾ Свой вариант")
@@ -3984,7 +4229,7 @@ class App(tk.Tk):
             l.pack(side="left")
             l.bind("<Button-1>", lambda e, k=key: self.set_period(k))
             self.period_lbls[key] = l
-        self.hist_sum = tk.Label(box, text="", bg=C["panel"], fg=C["glow"], font=(SERIF, 11, "italic"),
+        self.hist_sum = tk.Label(box, text="", bg=C["panel"], fg=C["glow"], font=(SANS, 11),
                                  anchor="w")
         self.hist_sum.pack(fill="x", pady=(8, 4))
         cols = tk.Frame(box, bg=C["panel"])
@@ -3996,8 +4241,7 @@ class App(tk.Tk):
         self.hist_artists.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         self.hist_tracks.grid(row=0, column=1, sticky="nsew")
 
-        tk.Label(box, text="НЕДАВНО", bg=C["panel"], fg=C["gold"], font=(SERIF, 9, "bold"),
-                 anchor="w").pack(fill="x", pady=(10, 2))
+        section(box, "Недавно", pady=(14, 4))
         self.hist_recent = tk.Frame(box, bg=C["panel"])
         self.hist_recent.pack(fill="x")
 
@@ -4086,7 +4330,7 @@ class App(tk.Tk):
         if c.get("lastfm_session") and c.get("lastfm_on"):
             err = self.lastfm.last_error
             self.lfm_lbl.config(text=f"Last.fm: {c.get('lastfm_user')} ✓" + (f"  ·  {err}" if err else ""),
-                                fg=C["red"] if err else C["glow"])
+                                fg=C["err"] if err else C["glow"])
         else:
             self.lfm_lbl.config(text="Last.fm не подключён", fg=C["muted"])
 
@@ -4141,20 +4385,19 @@ class App(tk.Tk):
                  ("system", "Только приложения Windows (Spotify, браузер, AIMP…)"))
         for key, text in modes:
             t = PToggle(box, text, self.cfg.get("source_mode") == key,
-                        lambda k=key: self.set_source_mode(k))
+                        lambda k=key: self.set_source_mode(k), radio=True)
             t.pack(fill="x", pady=2)
             self.src_toggles[key] = t
         if not HAS_SMTC:
             tk.Label(box, text="⚠ Нет модулей winrt — приложения Windows не видны.\n"
                                "Собери exe через build.bat, там они ставятся сами.",
-                     bg=C["panel"], fg=C["red"], font=(SANS, 9), justify="left").pack(anchor="w", pady=(6, 0))
+                     bg=C["panel"], fg=C["err"], font=(SANS, 9), justify="left").pack(anchor="w", pady=(6, 0))
 
-        tk.Frame(box, bg=C["line"], height=1).pack(fill="x", pady=10)
-        tk.Label(box, text="ЕСЛИ ИГРАЮТ И МУЗЫКА, И ВИДЕО", bg=C["panel"], fg=C["gold"],
-                 font=(SERIF, 9, "bold")).pack(anchor="w")
+        tk.Frame(box, bg=C["line"], height=1).pack(fill="x", pady=(12, 0))
+        section(box, "ЕСЛИ ИГРАЮТ И МУЗЫКА, И ВИДЕО")
         self.multi_toggles = {}
         for key, text in MULTI_MODES.items():
-            t = PToggle(box, text, self.cfg.get("multi", "auto") == key, lambda k=key: self.set_multi(k))
+            t = PToggle(box, text, self.cfg.get("multi", "auto") == key, lambda k=key: self.set_multi(k), radio=True)
             t.pack(fill="x", pady=2)
             self.multi_toggles[key] = t
         vrow = tk.Frame(box, bg=C["panel"])
@@ -4168,9 +4411,8 @@ class App(tk.Tk):
         tk.Label(box, text="нужно только для «обе карточки»; переключать можно и из трея",
                  bg=C["panel"], fg=C["muted"], font=(SANS, 8)).pack(anchor="w", pady=(2, 0))
 
-        tk.Frame(box, bg=C["line"], height=1).pack(fill="x", pady=10)
-        tk.Label(box, text="VPN ИЗ NEKOBOXP3R", bg=C["panel"], fg=C["gold"],
-                 font=(SERIF, 9, "bold")).pack(anchor="w")
+        tk.Frame(box, bg=C["line"], height=1).pack(fill="x", pady=(12, 0))
+        section(box, "VPN ИЗ NEKOBOXP3R")
         self.tg_vpn = PToggle(box, "Показывать в Discord, что я в VPN (страна и время)",
                               self.cfg.get("vpn_card", True), self.save_vpn_opts)
         self.tg_vpn.pack(fill="x", pady=2)
@@ -4204,9 +4446,8 @@ class App(tk.Tk):
         tk.Label(box, text="через запятую, например:  chrome, telegram",
                  bg=C["panel"], fg=C["muted"], font=(SANS, 8)).pack(anchor="w", pady=(2, 0))
 
-        tk.Frame(box, bg=C["line"], height=1).pack(fill="x", pady=10)
-        tk.Label(box, text="СЕЙЧАС ВИЖУ", bg=C["panel"], fg=C["gold"],
-                 font=(SERIF, 9, "bold")).pack(anchor="w")
+        tk.Frame(box, bg=C["line"], height=1).pack(fill="x", pady=(12, 0))
+        section(box, "СЕЙЧАС ВИЖУ")
         self.sessions_box = tk.Frame(box, bg=C["panel"])
         self.sessions_box.pack(fill="x", pady=(4, 0))
         self._sessions_shown = None
@@ -4228,7 +4469,7 @@ class App(tk.Tk):
             row = tk.Frame(self.sessions_box, bg=C["panel"])
             row.pack(fill="x", pady=1)
             tk.Label(row, text="●" if playing else "○", bg=C["panel"],
-                     fg=C["red"] if playing else C["muted"], font=(SANS, 9)).pack(side="left")
+                     fg=C["ok"] if playing else C["muted"], font=(SANS, 9)).pack(side="left")
             tk.Label(row, text=app, bg=C["panel"], fg=C["glow"], font=(SANS, 9, "bold"),
                      width=13, anchor="w").pack(side="left", padx=(4, 0))
             line = f"{artist} — {title}" if artist else title
@@ -4343,7 +4584,7 @@ class App(tk.Tk):
                            "• кусок названия/исполнителя, например  подкаст\n"
                            "• папка, например  D:\\Музыка\\Голосовые",
                  bg=C["panel"], fg=C["muted"], font=(SANS, 9), justify="left").pack(anchor="w", pady=(12, 4))
-        self.bl_text = tk.Text(box, height=6, font=(SANS, 10), bg=C["bg"], fg=C["cream"],
+        self.bl_text = tk.Text(box, height=6, font=(SANS, 10), bg=C["input"], fg=C["cream"],
                                insertbackground=C["glow"], relief="flat", wrap="none",
                                highlightthickness=1, highlightbackground=C["line"],
                                highlightcolor=C["blue"])
@@ -4358,7 +4599,7 @@ class App(tk.Tk):
         tk.Label(box, text="Скрытые сайты — видео с них не попадёт ни в статус, ни в историю.\n"
                            "По строке: адрес (pornhub.com) или слово из названия сайта (rule34):",
                  bg=C["panel"], fg=C["muted"], font=(SANS, 9), justify="left").pack(anchor="w", pady=(14, 4))
-        self.hs_text = tk.Text(box, height=5, font=(SANS, 10), bg=C["bg"], fg=C["cream"],
+        self.hs_text = tk.Text(box, height=5, font=(SANS, 10), bg=C["input"], fg=C["cream"],
                                insertbackground=C["glow"], relief="flat", wrap="none",
                                highlightthickness=1, highlightbackground=C["line"],
                                highlightcolor=C["blue"])
@@ -4658,8 +4899,7 @@ class App(tk.Tk):
             self.start_btn.config(text="▶  Начать")
             self.start_btn.set_accent(True)
             self.set_state("off", "Остановлено")
-            self.track_lbl.config(text="—")
-            self.artist_lbl.config(text="")
+            self.set_now(None)
             self.current = None
             self.render_sessions([])
             if self.tray:
@@ -4697,6 +4937,9 @@ class App(tk.Tk):
                     continue
                 if cmd == "copy":
                     self.copy_track()
+                    continue
+                if cmd == "cover_img":
+                    self.got_cover(msg["url"], msg["img"])
                     continue
                 if cmd == "digest":
                     self.show_digest(manual=True)
@@ -4745,13 +4988,7 @@ class App(tk.Tk):
                 self.set_state(msg["state"], msg["text"])
                 track = msg.get("track")
                 self.current = track
-                if track:
-                    self.track_lbl.config(text=track["title"])
-                    extra = "  ·  " + track["album"] if track["album"] else ""
-                    self.artist_lbl.config(text=(track["artist"] or "Неизвестный исполнитель") + extra)
-                else:
-                    self.track_lbl.config(text="—")
-                    self.artist_lbl.config(text="")
+                self.set_now(track)
                 self.render_sessions(msg.get("sessions") or [])
                 if self.tray:
                     if track and msg["state"] in ("live", "paused"):
@@ -4763,6 +5000,8 @@ class App(tk.Tk):
                         self.tray.set_title(APP_NAME)
         except queue.Empty:
             pass
+        if self.np and self.np["playing"]:
+            self.draw_progress()                           # полоса времени бежит между сообщениями
         if self.hidden and self.hide_until and time.time() >= self.hide_until:
             self.set_hidden(False)                         # невидимка на время закончилась
             self.flash("Невидимка закончилась — статус снова виден")
