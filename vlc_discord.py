@@ -1018,7 +1018,18 @@ class Lyrics:
 
 
 # ───────────────────────── шаблоны статуса ─────────────────────────
-TEMPLATE_KEYS = ("title", "artist", "album", "app", "lyrics", "fav", "ab", "skin")
+TEMPLATE_KEYS = ("title", "artist", "album", "app", "lyrics", "fav", "ab", "skin", "plays")
+
+
+def plays_text(n):
+    """Который раз слушаешь трек — для {plays}: 1 → «впервые», 27 → «в 27-й раз»."""
+    try:
+        n = int(n or 0)
+    except (TypeError, ValueError):
+        return ""
+    if n < 1:
+        return ""
+    return "впервые" if n == 1 else f"в {n}-й раз"
 SEP = r"[—–\-·|/,:]"
 
 
@@ -2140,6 +2151,9 @@ class Worker(threading.Thread):
         self.play = None               # текущее прослушивание для истории
         self.stop_ev = threading.Event()
         self.hidden = False            # режим «невидимки»
+        self.hidden_until = 0          # невидимка на время: до какого момента (time.time), 0 — пока не выключат
+        self.pause_key, self.pause_since = None, 0.0     # что стоит на паузе и с какого момента
+        self.plays_cache = (None, "")  # {plays}: считается один раз за прослушивание
         self.ipc = None
         self.shown = False
         self.last_key = None
@@ -2383,10 +2397,11 @@ class Worker(threading.Thread):
                 if at is not None:
                     next_in = at - pos
 
+        track["plays"] = self.plays_for(track)
         file_cover = None
         if self.cfg.get("file_covers", True) and track.get("cover_file"):
             file_cover = FILE_COVERS.url_for(track["cover_file"], track.get("cover_hash"))
-        key = (track["src"], track["title"], track["artist"], track["playing"], file_cover,
+        key = (track["src"], track["title"], track["artist"], track["playing"], track["plays"], file_cover,
                bool(file_cover) and image_ok(file_cover), self.cfg.get("cover_rev", 0),
                bool(VIDEO_LINKS.get(track)) if is_video(track) else
                bool(YT_MUSIC.get(track)) if self.cfg.get("ytmusic", True) else None)
@@ -2438,6 +2453,32 @@ class Worker(threading.Thread):
         self.status("live" if track["playing"] else "paused",
                     ("В эфире" if track["playing"] else "На паузе") + f" · {track['app']}" + note,
                     track)
+
+    def long_pause(self, track, now):
+        """Трек стоит на паузе дольше, чем разрешено в настройках (pause_hide_min)."""
+        if track["playing"]:
+            self.pause_key = None
+            return False
+        pkey = (track["src"], track["title"], track["artist"])
+        if pkey != self.pause_key:
+            self.pause_key, self.pause_since = pkey, now
+        limit = pause_limit(self.cfg)
+        return bool(limit) and now - self.pause_since >= limit
+
+    def plays_for(self, track):
+        """{plays} — «впервые» / «в 5-й раз». Считается один раз за прослушивание:
+        иначе посреди трека, когда он засчитается в историю, число прыгнет."""
+        if not self.history or not track.get("title"):
+            return ""
+        p = self.play or {}
+        ck = (p.get("key"), p.get("started"))
+        if self.plays_cache[0] != ck:
+            try:
+                n = self.history.count(track["artist"], track["title"]) + (0 if p.get("logged") else 1)
+            except Exception:
+                n = 0
+            self.plays_cache = (ck, plays_text(n))
+        return self.plays_cache[1]
 
     def tick_vpn(self):
         """Карточка «VPN» через третье приложение Discord; данные — из NekoBoxP3R."""
@@ -3633,7 +3674,7 @@ class App(tk.Tk):
     # ── вкладка «Статус» ──
     SAMPLE = {"title": "Группа крови", "artist": "Кино", "album": "Группа крови",
               "app": "Spotify", "playing": True, "time": 75, "length": 287,
-              "fav": "♥", "ab": "", "skin": "Флешка"}
+              "fav": "♥", "ab": "", "skin": "Флешка", "plays": "в 7-й раз"}
 
     # заготовки: (ключ, название, верхняя строка, нижняя строка, подсказка на обложке, что под ником)
     STATUS_PRESETS = (
@@ -3642,6 +3683,7 @@ class App(tk.Tk):
         ("with_album", "С альбомом", "{title}", "{artist} · {album}", "{album}", "state"),
         ("with_app", "С названием плеера", "{title}", "{artist} · {app}", "{album}", "state"),
         ("fav", "С сердечком для любимых", "{fav} {title}", "{artist}", "{album}", "state"),
+        ("plays", "Со счётчиком прослушиваний", "{title}", "{artist} · {plays}", "{album}", "state"),
         ("minimal", "Только название", "{title}", "{app}", "{artist}", "details"),
     )
     LIST_LABELS = (("state", "нижнюю строку"), ("details", "верхнюю строку"), ("name", "имя приложения"))
@@ -3707,7 +3749,8 @@ class App(tk.Tk):
         chips.pack(fill="x", pady=(4, 0))
         tk.Label(chips, text="вставить:", bg=C["panel"], fg=C["muted"], font=(SANS, 8)).pack(side="left")
         for k, nice in (("title", "название"), ("artist", "исполнитель"), ("album", "альбом"),
-                        ("app", "плеер"), ("fav", "♥"), ("lyrics", "текст"), ("ab", "A–B"), ("skin", "скин")):
+                        ("app", "плеер"), ("fav", "♥"), ("lyrics", "текст"), ("ab", "A–B"), ("skin", "скин"),
+                        ("plays", "который раз")):
             c = tk.Label(chips, text=nice, bg=C["panel2"], fg=C["glow"], font=(SANS, 8), padx=6, cursor="hand2")
             c.pack(side="left", padx=2)
             c.bind("<Button-1>", lambda ev, k=k: self.insert_placeholder(k))
@@ -3728,7 +3771,7 @@ class App(tk.Tk):
     def sample_track(self):
         t = dict(self.SAMPLE)
         if self.current:
-            t.update({k: self.current.get(k, "") or t.get(k, "") for k in ("title", "artist", "album", "app")})
+            t.update({k: self.current.get(k, "") or t.get(k, "") for k in ("title", "artist", "album", "app", "plays")})
         t["fav"] = "♥"
         return t
 
@@ -3795,6 +3838,7 @@ class App(tk.Tk):
         t = dict(self.SAMPLE)
         if self.current:
             t.update({k: self.current.get(k, "") for k in ("title", "artist", "album", "app", "fav", "ab", "skin")})
+            t["plays"] = self.current.get("plays") or t["plays"]
         cfg = self.preview_cfg()
         t["lyrics"] = "строчка текста песни" if cfg.get("lyrics", "off") != "off" else ""
         details = render_tpl(cfg["fmt_details"], t) or t["title"]
