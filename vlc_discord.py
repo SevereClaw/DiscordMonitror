@@ -1866,6 +1866,7 @@ class History:
             id INTEGER PRIMARY KEY, ts INTEGER, artist TEXT, title TEXT, album TEXT, app TEXT,
             seconds INTEGER, length INTEGER, akey TEXT, tkey TEXT, lastfm INTEGER DEFAULT -1)""")
         self.db.execute("CREATE INDEX IF NOT EXISTS plays_ts ON plays(ts)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS plays_track ON plays(akey, tkey)")   # для {plays}
         self.db.commit()
 
     def add(self, track, seconds, ts, lastfm_state):
@@ -1883,18 +1884,35 @@ class History:
         with self.lock:
             return self.db.execute(sql, args).fetchall()
 
-    def totals(self, since):
+    @staticmethod
+    def _until(until):
+        return (" AND ts<?", (int(until),)) if until else ("", ())
+
+    def totals(self, since, until=None):
+        w, a = self._until(until)
         r = self._q("SELECT COUNT(*), COALESCE(SUM(seconds),0), COUNT(DISTINCT NULLIF(akey,''))"
-                    " FROM plays WHERE ts>=?", (since,))
+                    " FROM plays WHERE ts>=?" + w, (since, *a))
         return r[0]
 
-    def top_artists(self, since, n=5):
-        return self._q("SELECT MAX(artist), COUNT(*) FROM plays WHERE ts>=? AND akey<>''"
-                       " GROUP BY akey ORDER BY 2 DESC, MAX(ts) DESC LIMIT ?", (since, n))
+    def top_artists(self, since, n=5, until=None):
+        w, a = self._until(until)
+        return self._q("SELECT MAX(artist), COUNT(*) FROM plays WHERE ts>=? AND akey<>''" + w +
+                       " GROUP BY akey ORDER BY 2 DESC, MAX(ts) DESC LIMIT ?", (since, *a, n))
 
-    def top_tracks(self, since, n=5):
-        return self._q("SELECT MAX(artist), MAX(title), COUNT(*) FROM plays WHERE ts>=?"
-                       " GROUP BY akey, tkey ORDER BY 3 DESC, MAX(ts) DESC LIMIT ?", (since, n))
+    def top_tracks(self, since, n=5, until=None):
+        w, a = self._until(until)
+        return self._q("SELECT MAX(artist), MAX(title), COUNT(*) FROM plays WHERE ts>=?" + w +
+                       " GROUP BY akey, tkey ORDER BY 3 DESC, MAX(ts) DESC LIMIT ?", (since, *a, n))
+
+    def count(self, artist, title):
+        """Сколько раз этот трек уже засчитан."""
+        r = self._q("SELECT COUNT(*) FROM plays WHERE akey=? AND tkey=?",
+                    ((artist or "").strip().casefold(), (title or "").strip().casefold()))
+        return r[0][0]
+
+    def recent(self, n=5):
+        """Последние засчитанные треки: (когда, исполнитель, название)."""
+        return self._q("SELECT ts, artist, title FROM plays ORDER BY ts DESC, id DESC LIMIT ?", (n,))
 
     def pending_lastfm(self, n=50):
         return self._q("SELECT id, ts, artist, title, album, length FROM plays"
@@ -1913,6 +1931,50 @@ class History:
             for ts, *rest in rows:
                 w.writerow([time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)), *rest])
         return len(rows)
+
+
+def day_start(now=None):
+    """Полночь сегодняшнего дня (местное время) — для периода «Сегодня»."""
+    d = dt.date.fromtimestamp(now if now is not None else time.time())
+    return int(time.mktime(d.timetuple()))
+
+
+def last_week(now=None):
+    """Прошлая неделя (пн 00:00 — пн 00:00) и её «имя» — дата понедельника."""
+    d = dt.date.fromtimestamp(now if now is not None else time.time())
+    monday = d - dt.timedelta(days=d.weekday())
+    start = monday - dt.timedelta(days=7)
+    return int(time.mktime(start.timetuple())), int(time.mktime(monday.timetuple())), start.isoformat()
+
+
+def week_digest(history, now=None):
+    """«Итоги недели: 14 ч 20 мин музыки, 210 треков. Чаще всего — Кино (35)». None — слушал мало."""
+    since, until, _ = last_week(now)
+    count, secs, _artists = history.totals(since, until)
+    if count < 3:
+        return None
+    h, m = divmod(int(secs) // 60, 60)
+    dur = f"{h} ч {m} мин" if h else f"{m} мин"
+    text = f"Итоги недели: {dur} музыки, {count} {plural(count, 'трек', 'трека', 'треков')}."
+    top = history.top_artists(since, 1, until)
+    if top and top[0][0]:
+        text += f" Чаще всего — {top[0][0]} ({top[0][1]})."
+    tracks = history.top_tracks(since, 1, until)
+    if tracks and tracks[0][2] > 1:
+        a, t, n = tracks[0]
+        text += f" Трек недели: {(a + ' — ') if a else ''}{t}."
+    return text
+
+
+def when_text(ts, now=None):
+    """Время прослушивания для списка «Недавно»: «14:32», «вчера 23:10», «12.12 18:00»."""
+    today = day_start(now)
+    hm = time.strftime("%H:%M", time.localtime(ts))
+    if ts >= today:
+        return hm
+    if ts >= today - 86400:
+        return "вчера " + hm
+    return time.strftime("%d.%m ", time.localtime(ts)) + hm
 
 
 # ───────────────────────── Last.fm ─────────────────────────
@@ -3793,7 +3855,8 @@ class App(tk.Tk):
         self.render_preview()
 
     # ── вкладка «История» ──
-    PERIODS = (("week", "Неделя", 7), ("month", "Месяц", 30), ("year", "Год", 365), ("all", "Всё время", None))
+    PERIODS = (("today", "Сегодня", 0), ("week", "Неделя", 7), ("month", "Месяц", 30), ("year", "Год", 365),
+               ("all", "Всё время", None))
 
     def build_history_tab(self, holder):
         outer, box = frame_box(holder, None)
@@ -3810,13 +3873,18 @@ class App(tk.Tk):
                                  anchor="w")
         self.hist_sum.pack(fill="x", pady=(8, 4))
         cols = tk.Frame(box, bg=C["panel"])
-        cols.pack(fill="both", expand=True)
+        cols.pack(fill="x")
         cols.columnconfigure(0, weight=1, uniform="c")
         cols.columnconfigure(1, weight=1, uniform="c")
         self.hist_artists = tk.Frame(cols, bg=C["panel"])
         self.hist_tracks = tk.Frame(cols, bg=C["panel"])
         self.hist_artists.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         self.hist_tracks.grid(row=0, column=1, sticky="nsew")
+
+        tk.Label(box, text="НЕДАВНО", bg=C["panel"], fg=C["gold"], font=(SERIF, 9, "bold"),
+                 anchor="w").pack(fill="x", pady=(10, 2))
+        self.hist_recent = tk.Frame(box, bg=C["panel"])
+        self.hist_recent.pack(fill="x")
 
         bot = tk.Frame(box, bg=C["panel"])
         bot.pack(fill="x", pady=(8, 0))
@@ -3835,7 +3903,7 @@ class App(tk.Tk):
             on = k == self.hist_period
             l.config(fg=C["cream"] if on else C["muted"], bg=C["panel2"] if on else C["panel"],
                      font=(SERIF, 10, "bold" if on else "normal"))
-        for f in (self.hist_artists, self.hist_tracks):
+        for f in (self.hist_artists, self.hist_tracks, self.hist_recent):
             for w in f.winfo_children():
                 w.destroy()
         self.update_lfm_label()
@@ -3843,7 +3911,7 @@ class App(tk.Tk):
             self.hist_sum.config(text="История недоступна")
             return
         days = {k: d for k, _, d in self.PERIODS}[self.hist_period]
-        since = int(time.time() - days * 86400) if days else 0
+        since = day_start() if days == 0 else int(time.time() - days * 86400) if days else 0
         count, secs, artists = self.history.totals(since)
         h, m = divmod(int(secs) // 60, 60)
         self.hist_sum.config(
@@ -3853,6 +3921,26 @@ class App(tk.Tk):
         self.fill_top(self.hist_artists, "ИСПОЛНИТЕЛИ", list(self.history.top_artists(since)))
         self.fill_top(self.hist_tracks, "ТРЕКИ",
                       [(t + (f" — {a}" if a else ""), n) for a, t, n in self.history.top_tracks(since)])
+        self.fill_recent(self.history.recent(5))
+
+    def fill_recent(self, rows):
+        """Последние засчитанные треки; клик — скопировать «исполнитель — название»."""
+        if not rows:
+            tk.Label(self.hist_recent, text="—", bg=C["panel"], fg=C["muted"], font=(SANS, 9),
+                     anchor="w").pack(fill="x")
+            return
+        for ts, artist, title in rows:
+            line = f"{artist} — {title}" if artist else title
+            row = tk.Frame(self.hist_recent, bg=C["panel"], cursor="hand2")
+            row.pack(fill="x", pady=(1, 0))
+            when = tk.Label(row, text=when_text(ts), bg=C["panel"], fg=C["muted"], font=(SANS, 8),
+                            width=11, anchor="w", cursor="hand2")
+            when.pack(side="left")
+            name = tk.Label(row, text=line[:52] + ("…" if len(line) > 52 else ""), bg=C["panel"],
+                            fg=C["cream"], font=(SANS, 9), anchor="w", cursor="hand2")
+            name.pack(side="left", fill="x", expand=True)
+            for w in (row, when, name):
+                w.bind("<Button-1>", lambda e, t=line: self.copy_text(t))
 
     def fill_top(self, frame, title, rows):
         tk.Label(frame, text=title, bg=C["panel"], fg=C["gold"], font=(SERIF, 9, "bold"),
