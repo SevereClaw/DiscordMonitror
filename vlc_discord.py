@@ -60,6 +60,8 @@ DEFAULT_CFG = {
     "covers": True,
     "file_covers": True,        # обложка, встроенная в сам файл (MP3 Плеер, VLC) → временный хостинг
     "show_paused": True,
+    "pause_hide_min": 10,       # пауза дольше стольких минут — статус убираем (0 — никогда)
+    "week_digest": True,        # в начале недели — уведомление «Итоги недели»
     "show_delay": 10,           # показывать новый трек, только если он играет столько секунд
     "lyrics": "off",            # текст песни: off | details | state
     "autostart": False,
@@ -2141,6 +2143,14 @@ class Hotkey(threading.Thread):
 
 
 # ───────────────────────── рабочий поток ─────────────────────────
+def pause_limit(cfg):
+    """Через сколько секунд паузы убирать статус (0 — никогда)."""
+    try:
+        return max(0.0, float(cfg.get("pause_hide_min", 10) or 0)) * 60
+    except (TypeError, ValueError):
+        return 0.0
+
+
 class Worker(threading.Thread):
     def __init__(self, cfg, out_q, history=None, lastfm=None):
         super().__init__(daemon=True)
@@ -2354,12 +2364,22 @@ class Worker(threading.Thread):
 
         if self.hidden:
             self.hide_activity()
-            self.status("hidden", "Невидимка: статус скрыт", track)
+            till = (" до " + time.strftime("%H:%M", time.localtime(self.hidden_until))
+                    if self.hidden_until else "")
+            self.status("hidden", "Невидимка: статус скрыт" + till, track)
+            return
+
+        # Долгая пауза: поставил на паузу и ушёл — статус убираем, вернётся, как только заиграет.
+        now = time.monotonic()
+        if self.long_pause(track, now):
+            self.hide_activity()
+            mins = int(pause_limit(self.cfg) // 60)
+            self.status("paused", f"На паузе дольше {mins} мин — убрал из статуса. "
+                                  f"Включишь музыку — вернётся" + self.v_note + self.n_note, track)
             return
 
         # Защита от пролистывания: новый трек ждёт show_delay секунд,
         # а в Discord пока остаётся предыдущий.
-        now = time.monotonic()
         tkey = (track["src"], track["title"], track["artist"])
         if tkey != self.pending_key:
             self.pending_key, self.pending_since = tkey, now
@@ -3593,6 +3613,19 @@ class App(tk.Tk):
         sp.bind("<KeyRelease>", lambda e: self.save_delay())
         tk.Label(drow, text="с   (0 — сразу)", bg=C["panel"], fg=C["muted"], font=(SANS, 9)).pack(side="left")
 
+        prow = tk.Frame(box, bg=C["panel"])
+        prow.pack(fill="x", pady=(6, 0))
+        tk.Label(prow, text="Убирать паузу из статуса через", bg=C["panel"], fg=C["cream"],
+                 font=(SANS, 10)).pack(side="left")
+        self.pause_var = tk.StringVar(value=str(self.cfg.get("pause_hide_min", 10)))
+        sp = tk.Spinbox(prow, from_=0, to=240, width=4, textvariable=self.pause_var, font=(SANS, 10),
+                        bg=C["bg"], fg=C["cream"], buttonbackground=C["panel2"], relief="flat",
+                        insertbackground=C["glow"], highlightthickness=1, highlightbackground=C["line"],
+                        command=self.save_pause_hide)
+        sp.pack(side="left", padx=6)
+        sp.bind("<KeyRelease>", lambda e: self.save_pause_hide())
+        tk.Label(prow, text="мин   (0 — никогда)", bg=C["panel"], fg=C["muted"], font=(SANS, 9)).pack(side="left")
+
         tk.Frame(box, bg=C["line"], height=1).pack(fill="x", pady=10)
         tk.Label(box, text="ТЕКСТ ПЕСНИ В СТАТУСЕ", bg=C["panel"], fg=C["gold"],
                  font=(SERIF, 9, "bold")).pack(anchor="w")
@@ -4315,6 +4348,15 @@ class App(tk.Tk):
             return
         if v != self.cfg.get("show_delay"):
             self.cfg["show_delay"] = v
+            save_cfg(self.cfg)
+
+    def save_pause_hide(self):
+        try:
+            v = max(0, min(240, int(self.pause_var.get())))
+        except ValueError:
+            return
+        if v != self.cfg.get("pause_hide_min"):
+            self.cfg["pause_hide_min"] = v
             save_cfg(self.cfg)
 
     def set_lyrics(self, key):
