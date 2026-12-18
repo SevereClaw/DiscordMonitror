@@ -3109,6 +3109,9 @@ class LastFMDialog(tk.Toplevel):
 
 
 # ───────────────────────── трей ─────────────────────────
+HIDE_FOR = ((30, "на 30 минут"), (60, "на 1 час"), (180, "на 3 часа"))
+
+
 class Tray:
     """Иконка возле часов: клик — открыть окно, правый клик — меню."""
     def __init__(self, app):
@@ -3119,8 +3122,12 @@ class Tray:
             img = Image.new("RGB", (64, 64), C["blue"])
         menu = pystray.Menu(
             pystray.MenuItem("Открыть", lambda i, it: q.put({"cmd": "show"}), default=True),
+            pystray.MenuItem("Скопировать, что играет", lambda i, it: q.put({"cmd": "copy"})),
             pystray.MenuItem("Пауза статуса", lambda i, it: q.put({"cmd": "toggle_hidden"}),
                              checked=lambda it: app.hidden),
+            pystray.MenuItem("Скрыть статус на время", pystray.Menu(*[
+                pystray.MenuItem(text, (lambda m: lambda i, it: q.put({"cmd": "hide_for", "min": m}))(mins))
+                for mins, text in HIDE_FOR])),
             pystray.MenuItem("Если играют музыка и видео", pystray.Menu(*[
                 pystray.MenuItem(text, (lambda k: lambda i, it: q.put({"cmd": "multi", "mode": k}))(key),
                                  checked=(lambda k: lambda it: app.cfg.get("multi", "auto") == k)(key),
@@ -3318,6 +3325,8 @@ class App(tk.Tk):
         self.q = queue.Queue()
         self.worker = None
         self.hidden = False
+        self.hide_until = 0               # невидимка на время: до какого момента (time.time)
+        self.flash_until = 0              # короткое сообщение в строке состояния не затирается до этого
         self.hotkey = None
         self.current = None
         try:
@@ -3522,8 +3531,10 @@ class App(tk.Tk):
         self.start_btn.pack(side="left", fill="x", expand=True, padx=(0, 6))
         self.hide_btn = PButton(row, "◐  Невидимка", self.toggle_hidden)
         self.hide_btn.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.hide_btn.bind("<Button-3>", self.hide_menu)          # правый клик — на время
         PButton(row, "🖼  Обложка", self.open_cover_dialog).pack(side="left")
-        self.hk_hint = tk.Label(box, text="", bg=C["panel"], fg=C["muted"], font=(SANS, 8))
+        self.hk_hint = tk.Label(box, text="", bg=C["panel"], fg=C["muted"], font=(SANS, 8),
+                                wraplength=440, justify="right")
         self.hk_hint.pack(anchor="e", pady=(4, 0))
         self.update_hk_hint()
 
@@ -4434,7 +4445,8 @@ class App(tk.Tk):
             self.status_lbl.config(text=f"Горячая клавиша: {combo}")
 
     def update_hk_hint(self):
-        self.hk_hint.config(text=f"невидимка — {self.cfg['hotkey']}")
+        self.hk_hint.config(text=f"клик по названию — копировать  ·  невидимка — {self.cfg['hotkey']}  ·  "
+                                 f"правый клик — на время")
 
     def save_fallback(self):
         self.cfg["fallback_image"] = self.fb_var.get().strip()
@@ -4504,10 +4516,18 @@ class App(tk.Tk):
         self.focus_force()
 
     def toggle_hidden(self):
-        self.hidden = not self.hidden
+        self.set_hidden(not self.hidden)
+
+    def set_hidden(self, on, until=0):
+        """Невидимка: until — до какого момента (time.time); 0 — пока не выключишь сам."""
+        self.hidden = on
+        self.hide_until = until if on else 0
         if self.worker:
             self.worker.hidden = self.hidden
-        self.hide_btn.config(text="◑  Показывать" if self.hidden else "◐  Невидимка")
+            self.worker.hidden_until = self.hide_until
+        till = time.strftime("%H:%M", time.localtime(self.hide_until)) if self.hide_until else ""
+        self.hide_btn.config(text=(f"◑  Показать (до {till})" if till else "◑  Показывать")
+                             if self.hidden else "◐  Невидимка")
         self.hide_btn.set_accent(False)
         self.hide_btn.config(bg="#3a2f66" if self.hidden else C["panel2"])
         self.hide_btn.base = "#3a2f66" if self.hidden else C["panel2"]
@@ -4515,7 +4535,49 @@ class App(tk.Tk):
             self.tray.refresh()
         if not self.worker:
             self.set_state("hidden" if self.hidden else "off",
-                           "Невидимка включена" if self.hidden else "Остановлено")
+                           (f"Невидимка до {till}" if till else "Невидимка включена")
+                           if self.hidden else "Остановлено")
+
+    def hide_for(self, minutes):
+        """Скрыть статус на время — потом он вернётся сам."""
+        self.set_hidden(True, time.time() + minutes * 60)
+        till = time.strftime("%H:%M", time.localtime(self.hide_until))
+        self.flash(f"Невидимка до {till} — потом статус вернётся сам")
+
+    def hide_menu(self, event):
+        m = tk.Menu(self, tearoff=0, bg=C["panel2"], fg=C["cream"], activebackground=C["blue"],
+                    activeforeground=C["bg"], font=(SANS, 10))
+        for mins, text in HIDE_FOR:
+            m.add_command(label="Скрыть " + text, command=lambda n=mins: self.hide_for(n))
+        m.add_separator()
+        m.add_command(label="Показывать" if self.hidden else "Скрыть, пока не включу",
+                      command=lambda: self.set_hidden(not self.hidden))
+        try:
+            m.tk_popup(event.x_root, event.y_root)
+        finally:
+            m.grab_release()
+
+    def copy_track(self):
+        """«Исполнитель — Название» и ссылка — в буфер обмена, чтобы скинуть другу."""
+        t = self.current
+        text = share_text(t) if t else ""
+        if not text:
+            self.flash("Сейчас ничего не играет — копировать нечего")
+            return
+        self.copy_text(text)
+
+    def copy_text(self, text):
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.update_idletasks()
+        except Exception as e:
+            self.flash(f"Не получилось скопировать: {e}")
+            return
+        msg = "Скопировано: " + text.replace("\n", "  ")
+        self.flash(msg)
+        if self.tray and self.state() in ("withdrawn", "iconic"):
+            self.tray.notify(msg[:200])
 
     def setup_vlc(self):
         if vlc_is_running():
@@ -4555,6 +4617,7 @@ class App(tk.Tk):
         self.save_blacklist(silent=True)
         self.worker = Worker(self.cfg, self.q, self.history, self.lastfm)
         self.worker.hidden = self.hidden
+        self.worker.hidden_until = self.hide_until
         self.worker.start()
         self.start_btn.config(text="■  Остановить")
         self.start_btn.set_accent(False)
@@ -4567,6 +4630,18 @@ class App(tk.Tk):
                 cmd = msg.get("cmd")
                 if cmd == "toggle_hidden":
                     self.toggle_hidden()
+                    continue
+                if cmd == "hide_for":
+                    self.hide_for(msg["min"])
+                    if self.tray and self.state() in ("withdrawn", "iconic"):
+                        self.tray.notify(f"Статус скрыт до "
+                                         f"{time.strftime('%H:%M', time.localtime(self.hide_until))}")
+                    continue
+                if cmd == "copy":
+                    self.copy_track()
+                    continue
+                if cmd == "digest":
+                    self.show_digest(manual=True)
                     continue
                 if cmd == "played":
                     if getattr(self, "active_tab", "") == "history":
@@ -4630,6 +4705,11 @@ class App(tk.Tk):
                         self.tray.set_title(APP_NAME)
         except queue.Empty:
             pass
+        if self.hidden and self.hide_until and time.time() >= self.hide_until:
+            self.set_hidden(False)                         # невидимка на время закончилась
+            self.flash("Невидимка закончилась — статус снова виден")
+            if self.tray and self.state() in ("withdrawn", "iconic"):
+                self.tray.notify("Невидимка закончилась — статус снова виден.")
         if self.body.winfo_reqheight() != self.body_need:
             self.layout_scroll()
         self.after(200, self.poll)
