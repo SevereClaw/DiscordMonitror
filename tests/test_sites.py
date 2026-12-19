@@ -74,12 +74,27 @@ check("окно Edge (англ.)", vd.tidy_window_title("Во все тяжки�
 check("окно Chrome", vd.tidy_window_title("Дюна (2021) — LordFilm - Google Chrome"), "Дюна (2021) — LordFilm")
 check("не браузер", vd.tidy_window_title("Блокнот"), "")
 
+check("yummyani в заголовке", vd.pirate_fix("Невероятное приключение ДжоДжо 2 сезон 12 серия смотреть онлайн — old.yummyani.me", "")[:3],
+      ("Невероятное приключение ДжоДжо", "2 сезон · 12 серия", "YummyAnime"))
+check("сайт old.yummyani.me", vd.site_name("https://old.yummyani.me/catalog/item/jojo"), "YummyAnime")
+
+# постер: выбор среди найденного (без сети)
+check("постер: падежи не мешают", vd._pick([(("Невероятные приключения ДжоДжо", "JoJo no Kimyou na Bouken"), "2012", "A"),
+                                           (("ДжоДжо: Золотой ветер", None), "2018", "B")],
+                                          "Невероятное приключение ДжоДжо", ""), "A")
+check("постер: год решает", vd._pick([(("Дюна",), "1984", "old"), (("Дюна",), "2021", "new")], "Дюна", "2021"), "new")
+check("постер: чужое — не берём", vd._pick([(("Дюна: Пророчество",), "2024", "x")], "Дюна", ""), None)
+vd.TITLE_POSTERS.cache[("Ведьмак", "HDrezka")] = "https://example.com/witcher.jpg"
+
 pt = {"app": "Edge", "title": "Ведьмак", "artist": "3 сезон · 2 серия", "album": "", "playing": True,
       "time": 10, "length": 0, "src": "msedge", "pirate": True, "site": "HDrezka", "page": "x"}
 a = vd.build_video_activity(pt, {})
 check("карточка: Смотрит HDrezka", a["name"], "HDrezka")
 check("карточка: название", a["details"], "Ведьмак")
 check("карточка: серия", a["state"], "3 сезон · 2 серия")
+check("карточка: нет превью — постер", a["assets"].get("large_image"), "https://example.com/witcher.jpg")
+check("карточка: превью главнее постера", vd.build_video_activity(pt, {}, thumb="https://example.com/frame.jpg")
+      ["assets"]["large_image"], "https://example.com/frame.jpg")
 check("карточка: Кинопоиск, а не YouTube", a["buttons"][0]["label"], "🎬 На Кинопоиске")
 
 print("ИТОГ:", "ошибок нет" if not fails else f"ошибки: {fails}")

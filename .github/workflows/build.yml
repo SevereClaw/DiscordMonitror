@@ -69,6 +69,12 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: python tests/test_scroll.py
 
+      - name: Title posters for films and anime (real requests)
+        continue-on-error: true
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tests/test_posters.py
+
       - name: YouTube Music search (real requests)
         env:
           PYTHONIOENCODING: utf-8

@@ -1146,7 +1146,8 @@ def build_activity(track, cfg, lyric=None):
     # хостинга у части людей Discord не открывает («?»), поэтому обложка из файла —
     # когда в iTunes такого трека нет (или выбрано «сначала из файла»).
     file_first = cfg.get("cover_order", "itunes") == "file"
-    want_web = (cfg.get("covers") or track.get("cover_file")) and (track["artist"] or track["title"])
+    want_web = ((cfg.get("covers") or track.get("cover_file")) and (track["artist"] or track["title"])
+                and not track.get("pirate"))           # фильм — не песня: в iTunes-музыке не ищем
 
     def web():
         c = find_cover(track["artist"], track["title"], track.get("album") or "") if want_web else None
@@ -1166,9 +1167,13 @@ def build_activity(track, cfg, lyric=None):
     mine, scope = custom_cover(cfg, track)
     if not mine and vinfo and vinfo.get("thumb"):  # ролик в браузере — превью с YouTube
         mine, scope = vinfo["thumb"], "превью YouTube"
+    if not mine and track.get("pirate") and not (cfg.get("file_covers", True) and track.get("cover_file")):
+        poster = TITLE_POSTERS.get(track)          # фильм/серия без превью — постер тайтла
+        if poster:
+            mine, scope = poster, "постер"
     if mine:                                       # своя картинка — всегда главнее
         act["assets"]["large_image"] = mine
-        COVER_SRC["last"] = scope if scope == "превью YouTube" else f"своя ({scope})"
+        COVER_SRC["last"] = scope if scope in ("превью YouTube", "постер") else f"своя ({scope})"
     def from_ytm():
         return ytm["thumb"] if ytm and ytm.get("thumb") and image_ok(ytm["thumb"]) else None
 
@@ -1760,7 +1765,7 @@ SITE_NAMES = [("youtube.com", "YouTube"), ("youtu.be", "YouTube"), ("twitch.tv",
               ("zetflix", "Zetflix"), ("filmix", "Filmix"), ("seasonvar", "Seasonvar"),
               ("lostfilm", "LostFilm"), ("baskino", "Baskino"), ("kinokrad", "KinoKrad"),
               ("kinovod", "Kinovod"), ("hdkinoteatr", "HDKinoteatr"), ("kinoprofi", "KinoProfi"),
-              ("animebest", "AnimeBest"), ("anixart", "Anixart"), ("anilife", "AniLife")]
+              ("animebest", "AnimeBest"), ("yummyani", "YummyAnime"), ("anixart", "Anixart"), ("anilife", "AniLife")]
 
 
 def site_name(url):
@@ -1779,6 +1784,8 @@ def site_name(url):
 # название — «Магическая битва», вторая строка — «2 сезон · 5 серия» (или имя сайта).
 _SITE_KEY = re.compile(r"[^a-zа-яё0-9]+")
 _KNOWN_SITES = {_SITE_KEY.sub("", n.lower()): n for _, n in SITE_NAMES}
+_KNOWN_SITES.update({_SITE_KEY.sub("", d.split(".")[0]): n for d, n in SITE_NAMES
+                     if len(d.split(".")[0]) >= 4})               # по адресу: «yummyani» → YummyAnime
 _KNOWN_SITES.update({"rezka": "HDrezka", "лордфильм": "LordFilm", "кинопоиск": "Кинопоиск",
                      "джутсу": "Jut.su", "анимего": "AnimeGO"})
 GENERIC_PLAYER = re.compile(
@@ -1959,6 +1966,124 @@ def pirate_fix(title, artist, titles=None):
     return c["title"], c["episode"] or site or "", site, raw
 
 
+# ── постер тайтла, когда у ролика нет превью ──
+ANIME_SITES = {"AnimeGO", "Jut.su", "AniLibria", "AniLiberty", "YummyAnime", "AnimeVost", "AnimeJoy", "AniDub",
+               "SovetRomantica", "Animedia", "Anime-Bit", "AnimeStars", "AniBoom", "Kodik", "Shikimori",
+               "Crunchyroll", "AniLib", "AnimeBest", "Anixart", "AniLife"}
+SHIKI = "https://shikimori.one"
+_YEAR = re.compile(r"\((19|20)\d\d\)")
+
+
+def _stems(s):
+    """Слова названия по первым 5 буквам: «Невероятное приключение» ≈ «Невероятные приключения»."""
+    s = _YEAR.sub(" ", (s or "").casefold().replace("ё", "е"))
+    s = re.sub(r"[,:]?\s*(сезон|season)\s*\d+|\d+\s*(сезон|season)", " ", s)
+    return [w[:5] for w in re.findall(r"\w+", s)]
+
+
+def title_score(want, got):
+    a, b = _stems(want), _stems(got)
+    if not a or not b:
+        return 0.0
+    sa, sb = set(a), set(b)
+    sc = len(sa & sb) / max(len(sa), len(sb))
+    return sc if a[0] == b[0] else sc * 0.8          # первое слово совпадает — надёжнее
+
+
+def _get_json(url, timeout=6):
+    req = urllib.request.Request(url, headers={"User-Agent": "MusicToDiscord/1.0", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def _pick(cands, want, year):
+    """cands: [(название, год, картинка)] → лучшая картинка или None."""
+    best, url = 0.0, None
+    for names, y, img in cands:
+        sc = max((title_score(want, n) for n in names if n), default=0.0)
+        if year and y and str(y) == year:
+            sc += 0.1
+        if sc > best:
+            best, url = sc, img
+    return url if best >= 0.75 else None
+
+
+def shikimori_poster(title, year=""):
+    js = _get_json(f"{SHIKI}/api/animes?limit=8&search=" + urllib.parse.quote(title))
+    cands = []
+    for x in js or []:
+        img = ((x.get("image") or {}).get("original") or "")
+        if not img or "missing" in img:
+            continue
+        cands.append(((x.get("russian"), x.get("name")), (x.get("aired_on") or "")[:4],
+                      img if img.startswith("http") else SHIKI + img.split("?")[0]))
+    return _pick(cands, title, year)
+
+
+def itunes_poster(title, year=""):
+    cands = []
+    for ent in ("movie", "tvSeason"):
+        js = _get_json("https://itunes.apple.com/search?country=ru&lang=ru_ru&limit=10&entity=" + ent
+                       + "&term=" + urllib.parse.quote(title))
+        for x in js.get("results") or []:
+            art = x.get("artworkUrl100") or ""
+            if not art:
+                continue
+            name = x.get("trackName") if ent == "movie" else re.sub(r",?\s*(сезон|season)\s*\d+.*$", "",
+                                                                    x.get("collectionName") or "", flags=re.I)
+            cands.append(((name,), (x.get("releaseDate") or "")[:4],
+                          re.sub(r"\d+x\d+bb", "600x600bb", art)))
+        url = _pick(cands, title, year)
+        if url:
+            return url
+    return None
+
+
+class TitlePosters:
+    """Постер фильма/сериала/аниме по названию; ищет в фоне, отдаёт из кэша."""
+    def __init__(self):
+        self.cache = {}
+        self.busy = set()
+        self.lock = threading.Lock()
+
+    def get(self, track):
+        title = (track.get("title") or "").strip()
+        if not title or not track.get("pirate"):
+            return None
+        key = (title, track.get("site") or "")
+        with self.lock:
+            if key in self.cache:
+                return self.cache[key]
+            if key in self.busy:
+                return None
+            self.busy.add(key)
+        threading.Thread(target=self._find, args=(key,), daemon=True).start()
+        return None
+
+    def _find(self, key):
+        title, site = key
+        m = _YEAR.search(title)
+        year = m.group(0)[1:5] if m else ""
+        q = _YEAR.sub("", title).strip()
+        order = (shikimori_poster, itunes_poster) if site in ANIME_SITES else (itunes_poster, shikimori_poster)
+        url = None
+        for fn in order:
+            try:
+                url = fn(q, year)
+            except Exception:
+                url = None
+            if url:
+                break
+        with self.lock:
+            self.cache[key] = url
+            self.busy.discard(key)
+            if len(self.cache) > 300:
+                self.cache.clear()
+
+
+TITLE_POSTERS = TitlePosters()
+
+
 def as_watching(act, info, track=None):
     """Карточка ролика из браузера: «Смотрит YouTube» вместо «Слушает <приложение>»."""
     act["type"] = 3
@@ -1986,7 +2111,8 @@ def build_video_activity(track, cfg, thumb=None):
         "instance": False,
     }
     info = VIDEO_LINKS.get(track)
-    img = (info or {}).get("thumb") or thumb or (cfg.get("video_image") or "").strip()
+    img = ((info or {}).get("thumb") or thumb or TITLE_POSTERS.get(track)       # нет превью — постер тайтла
+           or (cfg.get("video_image") or "").strip())
     if img:
         act["assets"]["large_image"] = img
     add_video_link(act, info)
@@ -2685,7 +2811,7 @@ class Worker(threading.Thread):
             file_cover = FILE_COVERS.url_for(track["cover_file"], track.get("cover_hash"))
         key = (track["src"], track["title"], track["artist"], track["playing"], track["plays"], file_cover,
                bool(file_cover) and image_ok(file_cover), self.cfg.get("cover_rev", 0),
-               bool(VIDEO_LINKS.get(track)) if is_video(track) else
+               (bool(VIDEO_LINKS.get(track)), TITLE_POSTERS.get(track)) if is_video(track) else
                bool(YT_MUSIC.get(track)) if self.cfg.get("ytmusic", True) else None)
         start = int(time.time()) - track["time"]
         seeked = (track["length"] > 0 and self.last_start is not None
@@ -2826,7 +2952,8 @@ class Worker(threading.Thread):
                 thumb = FILE_COVERS.url_for(track["cover_file"])
             start = int(time.time()) - track["time"]
             vinfo = VIDEO_LINKS.get(track)
-            key = (track["src"], track["title"], track["artist"], track["playing"], thumb, bool(vinfo))
+            key = (track["src"], track["title"], track["artist"], track["playing"], thumb, bool(vinfo),
+                   TITLE_POSTERS.get(track))
             seeked = track["length"] > 0 and self.v_start is not None and abs(start - self.v_start) > 3
             if key != self.v_key or seeked:
                 act = build_video_activity(track, self.cfg, thumb)
