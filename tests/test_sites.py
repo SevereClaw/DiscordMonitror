@@ -84,6 +84,31 @@ check("постер: падежи не мешают", vd._pick([(("Неверо�
                                           "Невероятное приключение ДжоДжо", ""), "A")
 check("постер: год решает", vd._pick([(("Дюна",), "1984", "old"), (("Дюна",), "2021", "new")], "Дюна", "2021"), "new")
 check("постер: чужое — не берём", vd._pick([(("Дюна: Пророчество",), "2024", "x")], "Дюна", ""), None)
+# постер из Википедии — на ответах в её формате (без сети)
+_real = vd._get_json
+calls = []
+
+
+def fake_wiki(url, timeout=6):
+    calls.append(url)
+    if "generator=search" in url:
+        return {"query": {"pages": {
+            "1": {"index": 1, "title": "Дюна (роман)", "pageprops": {"page_image": "Dune-book.jpg"}},
+            "2": {"index": 2, "title": "Дюна (фильм, 1984)", "pageprops": {"page_image": "Dune1984.jpg"}},
+            "3": {"index": 3, "title": "Дюна (фильм, 2021)", "pageprops": {"page_image": "Dune2021.jpg"}},
+            "4": {"index": 4, "title": "Вильнёв, Дени", "pageprops": {"page_image_free": "Villeneuve.jpg"}}}}}
+    f = urllib.parse.unquote(url.split("titles=")[1])
+    return {"query": {"pages": {"-1": {"imageinfo": [{"thumburl": "https://upload.wikimedia.org/x/600px-"
+                                                                  + f.split(":")[1] + "?utm=1"}]}}}}
+
+
+import urllib.parse  # noqa: E402
+vd._get_json = fake_wiki
+check("Википедия: фильм нужного года, не роман", vd.wiki_poster("Дюна", "2021"),
+      "https://upload.wikimedia.org/x/600px-Dune2021.jpg")
+check("Википедия: не нашли подходящее — ничего", vd.wiki_poster("Пацаны", ""), None)
+vd._get_json = _real
+
 vd.TITLE_POSTERS.cache[("Ведьмак", "HDrezka")] = "https://example.com/witcher.jpg"
 
 pt = {"app": "Edge", "title": "Ведьмак", "artist": "3 сезон · 2 серия", "album": "", "playing": True,

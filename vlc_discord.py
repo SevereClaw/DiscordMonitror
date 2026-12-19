@@ -1966,11 +1966,11 @@ def pirate_fix(title, artist, titles=None):
     return c["title"], c["episode"] or site or "", site, raw
 
 
-# ── постер тайтла, когда у ролика нет превью ──
+# ── постер тайтла, когда у ролика нет превью: аниме — Shikimori, фильмы и сериалы — Википедия ──
 ANIME_SITES = {"AnimeGO", "Jut.su", "AniLibria", "AniLiberty", "YummyAnime", "AnimeVost", "AnimeJoy", "AniDub",
                "SovetRomantica", "Animedia", "Anime-Bit", "AnimeStars", "AniBoom", "Kodik", "Shikimori",
                "Crunchyroll", "AniLib", "AnimeBest", "Anixart", "AniLife"}
-SHIKI = "https://shikimori.one"
+SHIKI = "https://shikimori.io"            # бывший shikimori.one (оттуда теперь перенаправляет)
 _YEAR = re.compile(r"\((19|20)\d\d\)")
 
 
@@ -1991,7 +1991,8 @@ def title_score(want, got):
 
 
 def _get_json(url, timeout=6):
-    req = urllib.request.Request(url, headers={"User-Agent": "MusicToDiscord/1.0", "Accept": "application/json"})
+    req = urllib.request.Request(url, headers={"User-Agent": "MusicToDiscord/1.0 (https://github.com/SevereClaw/DiscordMonitror) python-urllib",
+                                               "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8", "replace"))
 
@@ -2020,22 +2021,37 @@ def shikimori_poster(title, year=""):
     return _pick(cands, title, year)
 
 
-def itunes_poster(title, year=""):
+WIKI_API = "https://ru.wikipedia.org/w/api.php?action=query&format=json&redirects=1&"
+_FILMISH = re.compile(r"фильм|сериал|мультфильм|мультсериал|аниме|телесериал|минисериал|шоу", re.I)
+
+
+def wiki_poster(title, year=""):
+    """Постер фильма/сериала из русской Википедии (iTunes русские названия фильмов не знает).
+    Постеры там несвободные — берём файл из свойства страницы page_image, потом ссылку на него."""
+    q = f"{title} {year} фильм OR сериал OR мультфильм".replace("  ", " ")
+    js = _get_json(WIKI_API + "generator=search&gsrlimit=8&prop=pageprops&ppprop=page_image|page_image_free"
+                   "&gsrsearch=" + urllib.parse.quote(q))
+    pages = sorted(((js.get("query") or {}).get("pages") or {}).values(), key=lambda x: x.get("index", 99))
     cands = []
-    for ent in ("movie", "tvSeason"):
-        js = _get_json("https://itunes.apple.com/search?country=ru&lang=ru_ru&limit=10&entity=" + ent
-                       + "&term=" + urllib.parse.quote(title))
-        for x in js.get("results") or []:
-            art = x.get("artworkUrl100") or ""
-            if not art:
-                continue
-            name = x.get("trackName") if ent == "movie" else re.sub(r",?\s*(сезон|season)\s*\d+.*$", "",
-                                                                    x.get("collectionName") or "", flags=re.I)
-            cands.append(((name,), (x.get("releaseDate") or "")[:4],
-                          re.sub(r"\d+x\d+bb", "600x600bb", art)))
-        url = _pick(cands, title, year)
-        if url:
-            return url
+    for x in pages:
+        pp = x.get("pageprops") or {}
+        img = pp.get("page_image") or pp.get("page_image_free") or ""
+        t = x.get("title") or ""
+        kind = re.search(r"\s*\(([^)]*)\)\s*$", t)
+        if not img or (kind and not _FILMISH.search(kind.group(1))):
+            continue                         # «Дюна (роман)», «Ведьмак (персонаж)» — не то
+        y = re.search(r"(19|20)\d\d", kind.group(1)) if kind else None
+        cands.append(((t[:kind.start()] if kind else t,), y.group(0) if y else "", img))
+    fname = _pick(cands, title, year)
+    if not fname:
+        return None
+    js = _get_json(WIKI_API + "prop=imageinfo&iiprop=url&iiurlwidth=600&titles="
+                   + urllib.parse.quote("Файл:" + fname))
+    for x in ((js.get("query") or {}).get("pages") or {}).values():
+        for ii in x.get("imageinfo") or []:
+            url = ii.get("thumburl") or ii.get("url")
+            if url:
+                return url.split("?")[0]
     return None
 
 
@@ -2065,7 +2081,7 @@ class TitlePosters:
         m = _YEAR.search(title)
         year = m.group(0)[1:5] if m else ""
         q = _YEAR.sub("", title).strip()
-        order = (shikimori_poster, itunes_poster) if site in ANIME_SITES else (itunes_poster, shikimori_poster)
+        order = (shikimori_poster, wiki_poster) if site in ANIME_SITES else (wiki_poster, shikimori_poster)
         url = None
         for fn in order:
             try:

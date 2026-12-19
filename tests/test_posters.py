@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Постер тайтла (живые запросы): Shikimori для аниме, iTunes для фильмов и сериалов."""
+"""Постер тайтла (живые запросы): Shikimori для аниме, Википедия для фильмов и сериалов."""
 import os
 import sys
 import types
@@ -11,7 +11,7 @@ import vlc_discord as vd  # noqa: E402
 
 fails = []
 for name, fn, title in (("Shikimori", vd.shikimori_poster, "Невероятное приключение ДжоДжо"),
-                        ("iTunes", vd.itunes_poster, "Дюна")):
+                        ("Википедия", vd.wiki_poster, "Во все тяжкие")):
     try:
         url = fn(title)
         print(name, "→", url)
