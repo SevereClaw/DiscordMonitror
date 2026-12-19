@@ -375,11 +375,19 @@ async def _smtc_read():
             if not title:
                 continue
             app_id = s.source_app_user_model_id or ""
-            if app_label(app_id) in BROWSERS and is_browser_placeholder(title):
-                continue                                   # «A site is playing media» — не ролик
             artist = (props.artist or props.album_artist or "").strip()
             artist = re.sub(r"\s*-\s*Topic$", "", artist)          # YouTube «Кино - Topic»
-            if not artist and " - " in title:
+            extra = {}
+            if app_label(app_id) in BROWSERS:
+                fix = pirate_fix(title, artist)
+                if fix and not fix[0]:
+                    continue                               # «A site is playing media» и вкладку не узнали
+                if fix:                                    # фильм/серия: нормальное название
+                    title, artist = fix[0], fix[1]
+                    extra = {"pirate": True, "site": fix[2] or "", "page": fix[3]}
+            if extra:
+                pass
+            elif not artist and " - " in title:
                 artist, title = [x.strip() for x in title.split(" - ", 1)]
             elif artist and title.lower().startswith(artist.lower() + " - "):
                 title = title[len(artist) + 3:].strip()           # «Кино - Звезда…» от канала «Кино»
@@ -406,7 +414,7 @@ async def _smtc_read():
                 "filename": "", "path": "",
                 "playing": status == 4, "time": int(pos), "length": length,
                 "src": app_id, "app": app_label(app_id), "via": "smtc",
-                "current": app_id == cur_id, "cover_file": cover_file,
+                "current": app_id == cur_id, "cover_file": cover_file, **extra,
             })
         except Exception:
             continue
@@ -501,7 +509,8 @@ def is_hidden_site(track, cfg):
     _HIDDEN_NOW[:] = pats
     info = VIDEO_LINKS.get(track) or {}
     host = (urllib.parse.urlsplit(info.get("url") or "").hostname or "").lower()
-    hay = " ".join([track.get("title", ""), track.get("artist", ""), track.get("album", "")]).lower()
+    hay = " ".join([track.get("title", ""), track.get("artist", ""), track.get("album", ""),
+                    track.get("page", "")]).lower()
     for p in pats:
         if (host and (p in host)) or p.replace(".com", "").replace(".xxx", "") in hay:
             return True
@@ -1206,7 +1215,7 @@ def build_activity(track, cfg, lyric=None):
     if btns:
         act["buttons"] = btns
     if is_video(track):
-        as_watching(act, vinfo)
+        as_watching(act, vinfo, track)
     if not act["assets"]:
         del act["assets"]
     return act
@@ -1435,7 +1444,8 @@ class VideoLinks:
             if key in self.busy:
                 return None
             self.busy.add(key)
-        threading.Thread(target=self._find, args=(key, track.get("app") or ""), daemon=True).start()
+        threading.Thread(target=self._find, args=(key, track.get("app") or "", bool(track.get("pirate"))),
+                         daemon=True).start()
         return None
 
     def missing(self, track):
@@ -1445,7 +1455,7 @@ class VideoLinks:
             hit = self.cache.get(key)
         return hit is not None and not hit.get("url")
 
-    def _find(self, key, app):
+    def _find(self, key, app, pirate=False):
         title, channel = key
         info, err = {}, ""
         try:
@@ -1459,7 +1469,7 @@ class VideoLinks:
         if info.get("url"):
             m = _YT_ID.search(info["url"])
             vid = m.group(1) if m else None
-        if not info and not (app == "Firefox" and info_tabs_hidden(_HIDDEN_NOW)):
+        if not info and not pirate and not (app == "Firefox" and info_tabs_hidden(_HIDDEN_NOW)):
             try:
                 vid = youtube_search(title, channel)
                 if vid:
@@ -1745,7 +1755,12 @@ SITE_NAMES = [("youtube.com", "YouTube"), ("youtu.be", "YouTube"), ("twitch.tv",
               ("animedia", "Animedia"), ("anime-bit", "Anime-Bit"), ("animestars", "AnimeStars"),
               ("aniboom", "AniBoom"), ("kodik", "Kodik"), ("sibnet", "Sibnet"), ("rezka", "HDrezka"),
               ("crunchyroll", "Crunchyroll"), ("shikimori", "Shikimori"), ("ivi.ru", "Иви"),
-              ("okko.tv", "Okko"), ("wink.ru", "Wink"), ("start.ru", "START"), ("plvideo", "Платформа")]
+              ("okko.tv", "Okko"), ("wink.ru", "Wink"), ("start.ru", "START"), ("plvideo", "Платформа"),
+              ("lordfilm", "LordFilm"), ("lord-film", "LordFilm"), ("kinogo", "Kinogo"),
+              ("zetflix", "Zetflix"), ("filmix", "Filmix"), ("seasonvar", "Seasonvar"),
+              ("lostfilm", "LostFilm"), ("baskino", "Baskino"), ("kinokrad", "KinoKrad"),
+              ("kinovod", "Kinovod"), ("hdkinoteatr", "HDKinoteatr"), ("kinoprofi", "KinoProfi"),
+              ("animebest", "AnimeBest"), ("anixart", "Anixart"), ("anilife", "AniLife")]
 
 
 def site_name(url):
@@ -1758,10 +1773,197 @@ def site_name(url):
     return host if 3 <= len(host) <= 32 else "видео"       # незнакомый сайт — его адресом
 
 
-def as_watching(act, info):
+# ── пиратские и прочие сайты с фильмами, сериалами, аниме ──
+# Заголовок у них — «Смотреть Магическая битва 2 сезон 5 серия онлайн бесплатно в HD — AnimeGO»,
+# а плеер в рамке часто называет себя «Kodik Player». Делаем по-человечески:
+# название — «Магическая битва», вторая строка — «2 сезон · 5 серия» (или имя сайта).
+_SITE_KEY = re.compile(r"[^a-zа-яё0-9]+")
+_KNOWN_SITES = {_SITE_KEY.sub("", n.lower()): n for _, n in SITE_NAMES}
+_KNOWN_SITES.update({"rezka": "HDrezka", "лордфильм": "LordFilm", "кинопоиск": "Кинопоиск",
+                     "джутсу": "Jut.su", "анимего": "AnimeGO"})
+GENERIC_PLAYER = re.compile(
+    r"^\s*(kodik|alloha|collaps|videocdn|ashdi|hdvb|cdnmovies|bazon|vibix|turbo|lumex|aniboom|sibnet"
+    r"|playerjs|plyr|jw\s*player|video\.?js|html5)?\s*(player|плеер|video|видео|embed|iframe)?\s*$", re.I)
+_DOMAIN = re.compile(r"^(www\.)?[\w-]+(\.[\w-]+)*\.[a-zрф]{2,}$", re.I)
+_PIRATE_HINT = re.compile(
+    r"смотреть|онлайн|\bonline\b|бесплатно|\bwatch\b|\bсери[яи]\b|\bсезон|\bэпизод|episode|season"
+    r"|\bS\d{1,2}\s*E\d{1,3}\b|в хорошем качестве|\bhd\s*\d{3,4}|озвучк|\bфильм\b|\bсериал\b"
+    r"|мультфильм|мультсериал|дорам", re.I)
+_JUNK = [
+    r"смотреть(\s+(фильм|сериал|аниме|мультфильм|мультсериал|дораму|все\s+серии|все\s+сезоны))?",
+    r"онлайн|\bonline\b|бесплатно|\bfree\b|\bwatch\b|full\s+movie|full\s+hd|\bin\s+hd\b",
+    r"в\s+(хорошем|отличном|высоком|hd)\s+качестве(\s+(hd|fhd|full\s*hd)?\s*(\d{3,4}p?)?)?",
+    r"в\s+качестве\s+(hd|fhd|full\s*hd)?\s*(\d{3,4}p?)?", r"\bhd\s*rip\b|\bweb[- ]?dl\b",
+    r"\b(hd|fhd|uhd|4k)\b(\s*\d{3,4}p?)?", r"\b\d{3,4}p\b",
+    r"без\s+регистрации(\s+и\s+смс)?|без\s+рекламы|без\s+смс",
+    r"на\s+русском(\s+языке)?|в\s+русской\s+озвучке|русская\s+озвучка|с\s+русской\s+озвучкой",
+    r"с\s+субтитрами|все\s+серии(\s+подряд)?|все\s+сезоны(\s+подряд)?|все\s+части",
+    r"на\s+(сайте|портале)(\s+\S+)?",
+]
+_JUNK_RE = re.compile(r"(?<![\w])(" + "|".join(_JUNK) + r")(?![\w])", re.I)
+_LEAD_KIND = re.compile(r"^\s*(фильм|сериал|мультфильм|мультсериал|аниме(-сериал)?|дорама|тв[- ]шоу|movie|series)\s+",
+                        re.I)
+_EP = [   # (шаблон, что это) — порядок важен: S01E05 раньше отдельных номеров
+    (re.compile(r"\bS(\d{1,2})\s*E(\d{1,4})\b", re.I), "se"),
+    (re.compile(r"\b(\d{1,2})\s*(?:-?й\s*)?сезон\w*|\bсезон\s*(\d{1,2})\b|\bseason\s*(\d{1,2})\b"
+                r"|\b(\d{1,2})(?:st|nd|rd|th)?\s+season\b", re.I), "s"),
+    (re.compile(r"\b(\d{1,4})\s*(?:-?я\s*)?(?:серия|эпизод)\b|\b(?:серия|эпизод)\s*(\d{1,4})\b"
+                r"|\bepisode\s*(\d{1,4})\b|\bep\.?\s*(\d{1,4})\b", re.I), "e"),
+]
+_RANGE = re.compile(r"\b\d+\s*[-–]\s*\d+\s*(сезон\w*|сери[яий]\w*|эпизод\w*)", re.I)
+_SEPS = re.compile(r"\s+[|—–\-·:]\s+|\s*\|\s*")
+
+
+def is_generic_player(title):
+    """«Kodik Player», «Видео», «rezka.ag» — это не название фильма."""
+    t = (title or "").strip()
+    return bool(t) and (bool(GENERIC_PLAYER.match(t)) or bool(_DOMAIN.match(t)))
+
+
+def site_from_text(part):
+    """«HDrezka», «rezka.ag», «AnimeGO.org» → имя сайта или None."""
+    p = (part or "").strip().lower()
+    if not p or len(p) > 40:
+        return None
+    full = _SITE_KEY.sub("", p.removeprefix("www."))
+    if full in _KNOWN_SITES:                                      # «jut.su» → «Jut.su»
+        return _KNOWN_SITES[full]
+    key = _SITE_KEY.sub("", re.sub(r"\.(com|org|net|ru|me|tv|su|io|cc|biz|info|ag|club|online|site|pro|top|"
+                                   r"ws|to|lol|co|uno|in|xyz|fun|life|live|best)$", "", p.removeprefix("www.")))
+    if key in _KNOWN_SITES:
+        return _KNOWN_SITES[key]
+    for k, n in _KNOWN_SITES.items():
+        if len(k) >= 4 and k in key and len(key) <= len(k) + 6:   # «hdrezka», «lordfilm-2024»
+            return n
+    if _DOMAIN.match(p):
+        return p.removeprefix("www.")
+    return None
+
+
+def looks_pirate(title):
+    return bool(_PIRATE_HINT.search(title or "")) or any(
+        site_from_text(x) for x in _SEPS.split(title or "")[1:])
+
+
+def clean_video_title(raw):
+    """Заголовок страницы с фильмом/серией → {"title", "episode", "site"}."""
+    s = re.sub(r"^\(\d+\)\s*", "", (raw or "").strip())         # «(3) …» — счётчик уведомлений
+    site = None
+    parts = [x for x in _SEPS.split(s) if x.strip()]
+    while len(parts) > 1 and site_from_text(parts[-1]):          # «… — AnimeGO», «… | HDrezka»
+        site = site or site_from_text(parts.pop())
+    while len(parts) > 1 and site_from_text(parts[0]):           # «HDrezka: …»
+        site = site or site_from_text(parts.pop(0))
+    s = " — ".join(parts)
+    m = re.search(r"\s+(?:на|on)\s+([\w.-]{3,30})\s*$", s, re.I)   # «… на LordFilm»
+    if m and site_from_text(m.group(1)):
+        site = site or site_from_text(m.group(1))
+        s = s[:m.start()]
+    s = _RANGE.sub(" ", s)                       # «1-25 серия» — это список, а не серия
+    season = episode = None
+    for rx, kind in _EP:
+        m = rx.search(s)
+        if not m:
+            continue
+        nums = [g for g in m.groups() if g]
+        if kind == "se":
+            season, episode = int(nums[0]), int(nums[1])
+        elif kind == "s" and season is None:
+            season = int(nums[0])
+        elif kind == "e" and episode is None:
+            episode = int(nums[0])
+        s = s[:m.start()] + " " + s[m.end():]
+    s = _JUNK_RE.sub(" ", s)
+    s = re.sub(r"\(\s*\)|\[\s*\]", " ", s)
+    s = _LEAD_KIND.sub("", s)
+    s = re.sub(r"\s{2,}", " ", s)
+    # хвосты: « — », запятые, двоеточия, лишние слова-связки на концах
+    for _ in range(3):
+        s = re.sub(r"^[\s|—–\-·:,.!]+|[\s|—–\-·:,!]+$", "", s)
+        s = re.sub(r"(?i)^(и|в|на|все|and|in)\s+|\s+(и|в|на|все|and|in)$", "", s)
+    parts = [x.strip() for x in _SEPS.split(s) if x.strip()]
+    s = parts[0] if parts else s
+    alt = re.split(r"\s+/\s+", s)            # «Во все тяжкие / Breaking Bad (2008)» — оставим русское
+    if len(alt) > 1 and len(alt[0]) >= 2:
+        year = re.search(r"\((19|20)\d\d\)\s*$", alt[-1])
+        s = alt[0] + (" " + year.group(0).strip() if year and not re.search(r"\(\d{4}\)", alt[0]) else "")
+    ep = " · ".join(x for x in (f"{season} сезон" if season else "", f"{episode} серия" if episode else "") if x)
+    return {"title": s.strip() or (raw or "").strip(), "episode": ep, "site": site}
+
+
+_BROWSER_WIN = re.compile(r"\s*[-—–]\s*(Microsoft\W?\s*Edge|Google Chrome|Chromium|Opera(\s+GX)?|Яндекс\s*Браузер"
+                          r"|Yandex(\s+Browser)?|Mozilla Firefox|Firefox)\s*$", re.I)
+_WIN_PROFILE = re.compile(r"\s+[-—–:]\s+(Personal|Личный|Личное|Профиль\s*\d*|Profile\s*\d*|Work|Рабочий"
+                          r"|InPrivate|Гость|Guest|[^-—–]{1,24}\s*\(?InPrivate\)?)\s*:?\s*$", re.I)
+_WIN_MORE = re.compile(r"\s+(and|и)\s+(ещё|еще\s+)?\s*\d+\s+(more\s+)?(pages?|tabs?|страниц\w*|вкладк\w*)"
+                       r"(\s+(more))?\s*$", re.I)
+
+
+def tidy_window_title(t):
+    """«Магическая битва… и ещё 3 страницы - Личный — Microsoft Edge» → заголовок вкладки или ""."""
+    t = (t or "").replace("\u200b", "").strip()
+    if not _BROWSER_WIN.search(t):
+        return ""
+    t = _BROWSER_WIN.sub("", t)
+    t = _WIN_PROFILE.sub("", t)
+    t = _WIN_MORE.sub("", t)
+    return t.strip()
+
+
+def browser_window_titles():
+    """Заголовки активных вкладок всех окон браузеров (Edge, Chrome, Opera, Яндекс, Firefox)."""
+    if not user32:
+        return []
+    found = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
+    def cb(hwnd, _):
+        if user32.IsWindowVisible(hwnd):
+            n = user32.GetWindowTextLengthW(hwnd)
+            if n:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                user32.GetWindowTextW(hwnd, buf, n + 1)
+                t = tidy_window_title(buf.value)
+                if t:
+                    found.append(t)
+        return True
+
+    try:
+        user32.EnumWindows(cb, 0)
+    except Exception:
+        return []
+    return found
+
+
+def page_for_player(titles=None):
+    """Плеер не сказал название — берём вкладку браузера, похожую на страницу с фильмом/серией."""
+    titles = browser_window_titles() if titles is None else titles
+    good = [t for t in titles if not is_generic_player(t) and looks_pirate(t)]
+    return good[0] if len(good) == 1 else ""      # две разные — не угадываем
+
+
+def pirate_fix(title, artist, titles=None):
+    """Для ролика в браузере: (название, вторая строка, сайт, исходный заголовок) или None,
+    если это обычный ролик (YouTube и т.п.) и трогать не надо. ("", …) — пропустить сессию."""
+    raw = title
+    if is_browser_placeholder(title) or is_generic_player(title):
+        raw = page_for_player(titles)
+        if not raw:
+            return ("", "", None, title) if is_browser_placeholder(title) else None
+    elif artist and not (is_generic_player(artist) or site_from_text(artist)):
+        return None                                   # у ролика есть канал — это YouTube и т.п.
+    if raw == title and not looks_pirate(title):
+        return None
+    c = clean_video_title(raw)
+    site = c["site"] or (site_from_text(artist) if artist else None)
+    return c["title"], c["episode"] or site or "", site, raw
+
+
+def as_watching(act, info, track=None):
     """Карточка ролика из браузера: «Смотрит YouTube» вместо «Слушает <приложение>»."""
     act["type"] = 3
-    act["name"] = site_name((info or {}).get("url"))
+    url = (info or {}).get("url")
+    act["name"] = site_name(url) if url or not (track or {}).get("site") else track["site"]
     act["status_display_type"] = 2          # в списке участников — название ролика
 
 
@@ -1788,7 +1990,7 @@ def build_video_activity(track, cfg, thumb=None):
     if img:
         act["assets"]["large_image"] = img
     add_video_link(act, info)
-    as_watching(act, info)
+    as_watching(act, info, track)
     if cfg.get("badge", "none") == "app" and act["assets"].get("large_image"):
         act["assets"]["small_image"] = app_icon_key(track, cfg, (info or {}).get("url"))
         act["assets"]["small_text"] = fit(act["name"] if act.get("name") != "видео" else track.get("app") or "")
@@ -1800,8 +2002,14 @@ def build_video_activity(track, cfg, thumb=None):
     elif track.get("elapsed_only"):
         act["timestamps"] = {"start": (int(time.time()) - track["time"]) * 1000}
     q = urllib.parse.quote(f"{channel} {title}".strip())
-    link = (info or {}).get("url") or f"https://www.youtube.com/results?search_query={q}"
-    act["buttons"] = [{"label": "▶ Смотреть" if info else "▶ Найти на YouTube", "url": link[:512]}]
+    if info and info.get("url"):
+        act["buttons"] = [{"label": "▶ Смотреть", "url": info["url"][:512]}]
+    elif track.get("pirate"):                 # фильм/серия: найти его на Кинопоиске, а не на YouTube
+        kq = urllib.parse.quote(re.sub(r"\s*\((19|20)\d\d\)", "", title).strip())
+        act["buttons"] = [{"label": "🎬 На Кинопоиске", "url": f"https://www.kinopoisk.ru/index.php?kp_query={kq}"}]
+    else:
+        act["buttons"] = [{"label": "▶ Найти на YouTube",
+                           "url": f"https://www.youtube.com/results?search_query={q}"[:512]}]
     return act
 
 
@@ -2135,7 +2343,7 @@ class LastFM:
             self.history.mark_lastfm([r[0] for r in good], 1)
 
     def now_playing(self, track):
-        if self.enabled() and track.get("artist"):
+        if self.enabled() and track.get("artist") and not track.get("pirate"):
             self.jobs.put(("now", dict(track)))
 
     def flush(self):
@@ -2359,7 +2567,8 @@ class Worker(threading.Thread):
         if not p["logged"] and p["listened"] >= needed_seconds(track["length"]):
             p["logged"] = True
             if self.history:
-                lf = 0 if (self.lastfm and self.lastfm.enabled() and track["artist"]) else -1
+                lf = 0 if (self.lastfm and self.lastfm.enabled() and track["artist"]
+                           and not track.get("pirate")) else -1     # фильм/серия — не песня
                 self.history.add(track, p["listened"], p["started"], lf)
                 self.q.put({"cmd": "played"})
                 if lf == 0:

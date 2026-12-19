@@ -43,5 +43,44 @@ check("не нашли — показываем", vd.is_hidden_site(tr, cfg), Fa
 check("слово из скрытых в названии — скрыто",
       vd.is_hidden_site(dict(tr, title="hentai 3"), cfg) if vd.VIDEO_LINKS.cache.setdefault(("hentai 3", ""), {"_t": 9e18}) else None, True)
 
+# ── пиратские сайты: нормальное название вместо заголовка страницы ──
+P = [("Смотреть Магическая битва 2 сезон 5 серия онлайн бесплатно в хорошем качестве HD 720 — AnimeGO",
+      ("Магическая битва", "2 сезон · 5 серия", "AnimeGO")),
+     ("Наруто: Ураганные хроники 120 серия — Jut.su", ("Наруто: Ураганные хроники", "120 серия", "Jut.su")),
+     ("Во все тяжкие (2008) смотреть онлайн бесплатно в хорошем качестве HD 720", ("Во все тяжкие (2008)", "", None)),
+     ("Сериал Во все тяжкие / Breaking Bad (2008) смотреть онлайн в HD 1080 на LordFilm",
+      ("Во все тяжкие (2008)", "LordFilm", "LordFilm")),
+     ("Фильм Дюна: Часть вторая (2024) смотреть онлайн бесплатно в HD 1080p - LordFilm",
+      ("Дюна: Часть вторая (2024)", "LordFilm", "LordFilm")),
+     ("Смотреть Ведьмак 3 сезон 2 серия онлайн бесплатно | HDrezka", ("Ведьмак", "3 сезон · 2 серия", "HDrezka")),
+     ("Пацаны S04E03 смотреть онлайн — rezka.ag", ("Пацаны", "4 сезон · 3 серия", "HDrezka")),
+     ("Атака титанов [ТВ-1] 1-25 серия смотреть онлайн в русской озвучке", ("Атака титанов [ТВ-1]", "", None)),
+     ("Interstellar (2014) Watch Online Free Full HD", ("Interstellar (2014)", "", None))]
+for raw, want in P:
+    check("пират: " + want[0], (vd.pirate_fix(raw, "") or ())[:3], want)
+check("YouTube с каналом — не трогаем", vd.pirate_fix("Rick Astley - Never Gonna Give You Up", "Rick Astley"), None)
+check("обычный ролик без канала — не трогаем", vd.pirate_fix("Как устроен двигатель", ""), None)
+win = ["Почта", "Смотреть Магическая битва 2 сезон 5 серия онлайн — AnimeGO"]
+check("Kodik Player → вкладка браузера", vd.pirate_fix("Kodik Player", "", win)[:3],
+      ("Магическая битва", "2 сезон · 5 серия", "AnimeGO"))
+check("заглушка Edge → вкладка браузера", vd.pirate_fix("A site is playing media", "", ["Чужой (1979) смотреть онлайн — HDrezka"])[:3],
+      ("Чужой (1979)", "HDrezka", "HDrezka"))
+check("заглушка, вкладки не узнали — пропустить", vd.pirate_fix("A site is playing media", "", ["YouTube"])[0], "")
+check("две разные вкладки — не угадываем", vd.page_for_player(["Дюна смотреть онлайн", "Чужой смотреть онлайн"]), "")
+check("окно Edge", vd.tidy_window_title("Смотреть Ведьмак 3 сезон онлайн | HDrezka и ещё 3 страницы - Личный — Microsoft\u200b Edge"),
+      "Смотреть Ведьмак 3 сезон онлайн | HDrezka")
+check("окно Edge (англ.)", vd.tidy_window_title("Во все тяжкие (2008) смотреть онлайн and 2 more pages - Personal - Microsoft\u200b Edge"),
+      "Во все тяжкие (2008) смотреть онлайн")
+check("окно Chrome", vd.tidy_window_title("Дюна (2021) — LordFilm - Google Chrome"), "Дюна (2021) — LordFilm")
+check("не браузер", vd.tidy_window_title("Блокнот"), "")
+
+pt = {"app": "Edge", "title": "Ведьмак", "artist": "3 сезон · 2 серия", "album": "", "playing": True,
+      "time": 10, "length": 0, "src": "msedge", "pirate": True, "site": "HDrezka", "page": "x"}
+a = vd.build_video_activity(pt, {})
+check("карточка: Смотрит HDrezka", a["name"], "HDrezka")
+check("карточка: название", a["details"], "Ведьмак")
+check("карточка: серия", a["state"], "3 сезон · 2 серия")
+check("карточка: Кинопоиск, а не YouTube", a["buttons"][0]["label"], "🎬 На Кинопоиске")
+
 print("ИТОГ:", "ошибок нет" if not fails else f"ошибки: {fails}")
 sys.exit(1 if fails else 0)
