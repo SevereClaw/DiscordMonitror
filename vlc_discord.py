@@ -507,6 +507,7 @@ def read_mp3player():
         "src": "mp3player", "app": MP3P_APP, "via": "mp3player",
         "has_lyrics": bool(d.get("has_lyrics")), "lyric": d.get("lyric"),
         "ptime": pos, "lyric_next": d.get("lyric_next"), "lyric_next_at": d.get("lyric_next_at"),
+        "lyric_pos": float(d.get("position") or 0),          # позиция, на которой плеер назвал строку
         "fav": "♥" if d.get("fav") else "", "ab": ("🔁 A–B " + d["ab"]) if d.get("ab") else "",
         "skin": d.get("skin") or "",
         "cover_file": d.get("cover_file") or "", "cover_hash": d.get("cover_hash") or "",
@@ -1046,20 +1047,26 @@ def fit(s, lo=2, hi=128):
 
 
 # ───────────────────────── текст песни (LRCLIB) ─────────────────────────
-def parse_lrc(text):
-    """«[01:23.45] строка» → [(83.45, "строка"), …]"""
+def parse_lrc(text, shift=0.0):
+    """«[01:23.45] строка» → [(83.45, "строка"), …]. Как в MP3 Плеере: [offset:] (и shift
+    секунд сверху) сдвигает строки раньше, пословные метки <00:12.34> из текста убираются."""
     out = []
+    m = re.search(r"\[offset:\s*([+-]?\d+)\s*\]", text or "", re.I)
+    shift += int(m.group(1)) / 1000.0 if m else 0.0
     for line in (text or "").splitlines():
         tags = re.findall(r"\[(\d+):(\d+(?:[.:]\d+)?)\]", line)
-        words = re.sub(r"\[[^\]]*\]", "", line).strip()
-        for m, sec in tags:
-            out.append((int(m) * 60 + float(sec.replace(":", ".")), words))
+        words = re.sub(r"<\d+:\d+(?:[.:]\d+)?>", "", re.sub(r"\[[^\]]*\]", "", line)).strip()
+        for mm, sec in tags:
+            out.append((max(0.0, int(mm) * 60 + float(sec.replace(":", ".")) - shift), words))
     out.sort(key=lambda x: x[0])
     return out
 
 
 LYRIC_LEAD = 0.5        # строку шлём чуть раньше: Discord доносит её до друзей ~полсекунды
 LYRIC_GAP = 4.2         # чаще Discord статус не меняет: при пачке обновлений он «застывает»
+LYRIC_WIDTH = 120       # больше строка статуса не вместит (128 знаков с «♪ »). Урезать до видимой
+                        # ширины карточки нельзя: не влезшая строка ждала бы ещё 4 с и отставала
+LYRIC_SEP = " / "
 
 
 def next_line_at(lines, pos):
@@ -1079,6 +1086,167 @@ def current_line(lines, pos):
         else:
             break
     return cur
+
+
+def lyric_page(lines, pos, gap=LYRIC_GAP, width=LYRIC_WIDTH, measure=len):
+    """Что показать в статусе на секунде pos, если сменить его снова можно только через gap секунд.
+    Строки, которые прозвучат до этого, идут вместе: «You've got to / burn my dread» — так быстрый
+    текст не отстаёт от песни и строки не проскакивают. → (текст, last): текст None — до первой
+    строки, "" — проигрыш; last — секунда последней строки, которую он покрывает (следующую
+    за ней надо показать вовремя)."""
+    i = -1
+    for k, (t, _) in enumerate(lines):
+        if t > pos:
+            break
+        i = k
+    last = lines[i][0] if i >= 0 else float("-inf")
+    page = [lines[i][1]] if i >= 0 and lines[i][1] else []
+    size = sum(measure(w) for w in page)
+    for k in range(i + 1, len(lines)):
+        t, words = lines[k]
+        if t >= pos + gap:
+            break                                    # эту успеем показать отдельно
+        if not words:                                # пустая строка — проигрыш
+            after = next((t2 for t2, w2 in lines[k + 1:] if w2), None)
+            if after is None or after - t >= gap:
+                break                                # долгий: на нём страница кончается, дальше «♪ ♪ ♪»
+            last = t                                 # короткий — не тратим на него смену статуса
+            continue
+        add = measure(words) + (len(LYRIC_SEP) if page else 0)
+        if page and size + add > width:
+            break                                    # не влезет в статус — пойдёт следующей
+        page.append(words)
+        size += add
+        last = t
+    text = LYRIC_SEP.join(page) if page else ("" if i >= 0 else None)
+    return text, last
+
+
+class Mp3pLyrics:
+    """Текст песни из MP3 Плеера во времени. Плеер называет только текущую и следующую строку,
+    а чтобы показать сразу несколько быстрых строк, нужно видеть дальше. Поэтому берём его .lrc
+    целиком — ищем, как ищет сам плеер, с его сдвигом и скоростью текста для трека — и сверяем
+    с тем, что говорит плеер. Не нашли или не совпал — запоминаем строки, которые плеер уже назвал."""
+    SETTINGS = os.path.join(os.path.dirname(MP3P_PATH), "settings.json")
+
+    def __init__(self):
+        self.path = None
+        self.learned = {}           # секунда → строка, как называл плеер
+        self.file = None            # [(сек, строка)] из .lrc плеера
+        self.file_ok = None         # None — ещё не сверяли; True / False
+        self.retry_at = 0.0         # когда поискать .lrc снова, если не нашёлся или не совпал
+        self.dirs = (None, 0.0, {})  # папки с текстами → (когда смотрели, имя → путь)
+
+    @staticmethod
+    def _key(p):
+        return os.path.normcase(os.path.normpath(p)) if p else ""
+
+    @staticmethod
+    def _name(stem):
+        """Имя для сравнения, как в плеере: регистр, ё/е, знаки и номер трека не важны."""
+        stem = re.sub(r"^\s*\d{1,3}\s*[.\-_)]?\s*", "", stem or "") or stem
+        return re.sub(r"[\W_]+", "", stem.lower().replace("ё", "е"))
+
+    def find_lrc(self, path, cfg):
+        """Как ищет сам плеер: своя привязка «трек → .lrc», то же имя рядом с треком или
+        в подпапке Lyrics, потом «папки с текстами»."""
+        key = self._key(path)
+        for t, p in (cfg.get("lrc_links") or {}).items():
+            if self._key(t) == key and p and os.path.isfile(p):
+                return p
+        folder = os.path.dirname(path)
+        stem = os.path.splitext(os.path.basename(path))[0]
+        for d in (folder, os.path.join(folder, "Lyrics"), os.path.join(folder, "lyrics")):
+            try:
+                for name in os.listdir(d):
+                    n, ext = os.path.splitext(name)
+                    if ext.lower() == ".lrc" and n.lower() == stem.lower():
+                        return os.path.join(d, name)
+            except OSError:
+                continue
+        dirs = tuple(d for d in (cfg.get("lyrics_dirs") or []) if isinstance(d, str) and os.path.isdir(d))
+        if not dirs:
+            return None
+        if dirs != self.dirs[0] or time.monotonic() - self.dirs[1] > 300:
+            names = {}
+            for d in dirs:
+                for root, _sub, files in os.walk(d):
+                    for f in files:
+                        n, ext = os.path.splitext(f)
+                        if ext.lower() == ".lrc":
+                            names.setdefault(self._name(n), os.path.join(root, f))
+            self.dirs = (dirs, time.monotonic(), names)
+        return self.dirs[2].get(self._name(stem))
+
+    def load(self, path):
+        """Раскладка .lrc для трека, как её видит плеер (его [offset:], свой сдвиг и скорость)."""
+        try:
+            with open(self.SETTINGS, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            cfg = cfg if isinstance(cfg, dict) else {}
+        except Exception:
+            cfg = {}
+        p = self.find_lrc(path, cfg)
+        if not p:
+            return None
+        with open(p, "rb") as f:
+            raw = f.read(1 << 20)
+        for enc in ("utf-8-sig", "cp1251", "latin-1"):       # русские .lrc часто в Windows-1251
+            try:
+                text = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        key = self._key(path)
+
+        def own(name, default):
+            for t, v in (cfg.get(name) or {}).items():
+                if self._key(t) == key:
+                    try:
+                        return float(v)
+                    except (TypeError, ValueError):
+                        break
+            return default
+        lines = parse_lrc(text, own("lrc_offset", 0) / 1000.0)
+        k = own("lrc_speed", 1.0) or 1.0
+        if lines and abs(k - 1.0) > 0.001:                   # «скорость текста» в плеере
+            t0 = lines[0][0]
+            lines = [(t0 + (t - t0) / k, w) for t, w in lines]
+        return lines or None
+
+    @staticmethod
+    def _norm(s):
+        return re.sub(r"\W+", "", re.sub(r"\[[^\]]*\]", "", s or "")).casefold()
+
+    def lines(self, track):
+        path = track.get("path") or ""
+        if path != self.path:
+            self.path, self.learned, self.file, self.file_ok = path, {}, None, None
+            self.retry_at = 0.0
+        if self.file_ok is not True and time.monotonic() >= self.retry_at:
+            self.retry_at = time.monotonic() + 10            # скачал текст, подвинул его — подхватим
+            try:
+                self.file = self.load(path) if path else None
+            except Exception:
+                self.file = None
+            self.file_ok = None
+        pos = float(track.get("lyric_pos", track.get("ptime", 0)))    # где плеер назвал строку
+        nxt, at = track.get("lyric_next"), track.get("lyric_next_at")
+        if nxt is not None and at is not None:
+            at = round(float(at), 2)
+            for k in [k for k in self.learned if pos + 0.05 < k < at - 0.005]:
+                del self.learned[k]                          # между ними других строк нет (сдвинули текст)
+            self.learned[at] = nxt
+            if self.file and self.file_ok is not False:
+                n = self._norm(nxt)
+                self.file_ok = any(abs(t - at) < 0.06 and self._norm(w) == n for t, w in self.file)
+        cur = track.get("lyric")
+        if cur is not None:
+            if current_line(sorted(self.learned.items()), pos + 0.05) != cur:
+                self.learned[round(pos, 2)] = cur            # с какой секунды она, не знаем — с этой
+        if self.file_ok:
+            return self.file
+        return sorted(self.learned.items())
 
 
 class Lyrics:
@@ -3498,6 +3666,8 @@ class Worker(threading.Thread):
         self.last_start = None
         self.path_cache = (None, "")
         self.lyrics = Lyrics()
+        self.mp3p_lyrics = Mp3pLyrics()
+        self.lyr_page = None         # какие строки текста сейчас в статусе (см. lyric_now)
         self.pending_key, self.pending_since = None, 0.0   # защита от пролистывания
         self.last_set, self.last_lyric = 0.0, None
         self.wake_at = None          # когда проснуться к следующей строке текста
@@ -3548,6 +3718,20 @@ class Worker(threading.Thread):
                 continue
             self.nap()
         self.clear()
+
+    def lyric_now(self, track, lines, p):
+        """Строки текста для статуса на секунде p (см. lyric_page) и через сколько секунд их сменить.
+        Показанные строки держатся, пока не началась строка, которую они не покрывают."""
+        tkey = (track["src"], track["title"], track["artist"])
+        pg = self.lyr_page
+        if pg and pg["key"] == tkey and pg["from"] - 1.5 <= p:          # назад не перематывали
+            until = next_line_at(lines, pg["last"])
+            if until is None or p < until:
+                return pg, (until - p if until is not None else None)
+        measure = (lambda w: len(romaji(w))) if self.cfg.get("romaji", True) else len
+        text, last = lyric_page(lines, p, measure=measure)
+        until = next_line_at(lines, last)
+        return {"key": tkey, "from": p, "last": last, "text": text}, (until - p if until is not None else None)
 
     def nap(self):
         """Пауза между проверками (до 1,5 с). Просыпаемся раньше, если MP3 Плеер
@@ -3780,24 +3964,17 @@ class Worker(threading.Thread):
             self.ipc = DiscordIPC(self.cfg["client_id"])
             self.ipc.connect()
 
-        lyric, next_in = None, None
-        if self.cfg.get("lyrics", "off") != "off" and track["playing"] and track.get("has_lyrics"):
-            lyric = track.get("lyric") or ""              # строка из .lrc рядом с треком (MP3 Плеер)
-            nxt, at = track.get("lyric_next"), track.get("lyric_next_at")
-            if nxt is not None and at is not None:
-                left = float(at) - track.get("ptime", track["time"])
-                if left <= LYRIC_LEAD:
-                    lyric = nxt                           # вот-вот начнётся — шлём заранее
-                else:
-                    next_in = left - LYRIC_LEAD
-        elif self.cfg.get("lyrics", "off") != "off" and track["playing"] and track["length"] > 0:
-            lines = self.lyrics.get(track)
+        lyric, next_in, page = None, None, None
+        if self.cfg.get("lyrics", "off") != "off" and track["playing"]:
+            if track.get("has_lyrics"):                   # .lrc из MP3 Плеера
+                lines = self.mp3p_lyrics.lines(track)
+            else:
+                lines = self.lyrics.get(track) if track["length"] > 0 else None
             if lines:
-                pos = track.get("ptime", track["time"]) + LYRIC_LEAD
-                lyric = current_line(lines, pos)
-                at = next_line_at(lines, pos)
-                if at is not None:
-                    next_in = at - pos
+                page, next_in = self.lyric_now(track, lines, track.get("ptime", track["time"]) + LYRIC_LEAD)
+                lyric = page["text"]
+            if track.get("has_lyrics") and lyric is None:
+                lyric = ""                                # до первой строки — «♪ ♪ ♪», как в плеере
 
         track["plays"] = self.plays_for(track)
         file_cover = None
@@ -3828,6 +4005,9 @@ class Worker(threading.Thread):
             self.shown, self.last_key, self.last_start = True, key, start
             self.last_src = track["src"]
             self.last_set, self.last_lyric = now, lyric
+            self.lyr_page = page
+        elif page and lyric == self.last_lyric:
+            self.lyr_page = page                          # тот же текст уже в статусе
         track["cover_url"] = self.cover_url
         note = " · без веб-интерфейса VLC" if track.get("via") == "title" else ""
         if self.last_lyric:
@@ -5526,8 +5706,9 @@ class App(tk.Tk):
             t = PToggle(lrow, text, self.cfg.get("lyrics", "off") == key, lambda k=key: self.set_lyrics(k), radio=True)
             t.pack(side="left", padx=(0, 14))
             self.lyr_toggles[key] = t
-        tk.Label(box, text="Строчки с lrclib.net. Discord меняет статус не чаще раза в ~4 с, "
-                           "так что на быстрых песнях отдельные строки проскочат.",
+        tk.Label(box, text="Строчки из MP3 Плеера или с lrclib.net. Discord меняет статус не чаще раза "
+                           "в ~4 с, поэтому быстрые строки идут по две-три сразу («строка / следующая») — "
+                           "текст не отстаёт от песни.",
                  bg=C["panel"], fg=C["muted"], font=(SANS, 8), wraplength=470,
                  justify="left").pack(anchor="w", pady=(2, 0))
         self.tg_romaji = PToggle(box, "Японские песни — латиницей (ромадзи), чтобы друзья прочли",

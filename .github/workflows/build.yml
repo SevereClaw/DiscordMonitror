@@ -76,6 +76,10 @@ jobs:
         env:
           PYTHONIOENCODING: utf-8
         run: python tests/test_romaji.py
+      - name: Lyrics in the status (fast lines go together, Discord update limit)
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tests/test_lyrics.py
       - name: Anime episode on YummyAnime (Firefox IndexedDB, real Firefox values)
         env:
           PYTHONIOENCODING: utf-8
