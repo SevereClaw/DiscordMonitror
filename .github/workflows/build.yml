@@ -117,7 +117,8 @@ jobs:
           $p = Start-Process -FilePath "dist\Music-Discord.exe" -PassThru
           Start-Sleep -Seconds 15
           if ($p.HasExited) { Write-Error "Music-Discord.exe closed by itself (code $($p.ExitCode))"; exit 1 }
-          Stop-Process -Id $p.Id -Force
+          Stop-Process -Name "Music-Discord" -Force      # exe из одного файла — это два процесса
+          Start-Sleep -Seconds 2
           Write-Host "OK: Music-Discord.exe runs"
 
       - name: Smoke test - already connected to Discord (real start path, window must not hang)
@@ -129,15 +130,19 @@ jobs:
           New-Item -ItemType Directory -Force $dir | Out-Null
           Set-Content -Path (Join-Path $dir "config.json") -Value '{"client_id": "123456789012345678", "tray_hint_shown": true}'
           Remove-Item (Join-Path $dir "crash.log") -ErrorAction SilentlyContinue
+          if (Get-Process -Name "Music-Discord" -ErrorAction SilentlyContinue) { Write-Error "previous copy still running"; exit 1 }
           $p = Start-Process -FilePath "dist\Music-Discord.exe" -PassThru
           Start-Sleep -Seconds 15
           python -c "import base64,io,sys; from PIL import ImageGrab; b=io.BytesIO(); ImageGrab.grab().save(b,'PNG'); print('SHOT desktop.png', base64.b64encode(b.getvalue()).decode())"
-          $p.Refresh()
+          $app = Get-Process -Name "Music-Discord" -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
           $log = Join-Path $dir "crash.log"
           if (Test-Path $log) { Write-Host "---- crash.log ----"; Get-Content $log -Encoding utf8 }
-          if ($p.HasExited) { Write-Error "Music-Discord.exe closed by itself (code $($p.ExitCode))"; exit 1 }
-          if (-not $p.Responding) { Write-Error "Music-Discord.exe window is not responding"; Stop-Process -Id $p.Id -Force; exit 1 }
-          Stop-Process -Id $p.Id -Force
+          if (-not $app) { Write-Error "Music-Discord.exe closed by itself (no window)"; exit 1 }
+          $title = ($app | Select-Object -First 1).MainWindowTitle
+          Write-Host "window: $title"
+          if ($title -notlike "Music*Discord*") { Write-Error "unexpected window: $title"; Stop-Process -Name "Music-Discord" -Force; exit 1 }
+          if (-not ($app | Select-Object -First 1).Responding) { Write-Error "window is not responding"; Stop-Process -Name "Music-Discord" -Force; exit 1 }
+          Stop-Process -Name "Music-Discord" -Force
           Remove-Item (Join-Path $dir "config.json")
           Write-Host "OK: runs with a saved connection, window responds"
 
