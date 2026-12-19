@@ -1434,10 +1434,17 @@ def video_site(host):
     return any(dom in host for dom, _ in SITE_NAMES)
 
 
-def match_tab(title, artist, tabs, hidden=()):
+def is_youtube(url):
+    host = (urllib.parse.urlsplit(url or "").hostname or "").lower()
+    return host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
+
+
+def match_tab(title, artist, tabs, hidden=(), skip_youtube=False):
     """Адрес вкладки, где, скорее всего, играет ролик. Сначала — заголовок целиком,
-    потом — по совпадению слов, и наконец единственная вкладка с видеосайтом."""
-    tabs = [(t, u) for t, u in tabs if u.startswith("http")]
+    потом — по совпадению слов, и наконец единственная вкладка с видеосайтом.
+    skip_youtube — ролик без канала: YouTube канал сообщает всегда, значит, играет другой сайт,
+    а вкладка YouTube с тем же названием (серия, которую смотрел там раньше) — не та."""
+    tabs = [(t, u) for t, u in tabs if u.startswith("http") and not (skip_youtube and is_youtube(u))]
     wants = [w for w in (_norm_t(title), _norm_t(f"{artist} {title}"), _norm_t(f"{artist} - {title}")) if w]
     for t, u in tabs:
         nt = _norm_t(t)
@@ -1548,9 +1555,11 @@ class VideoLinks:
         info, err = {}, ""
         try:
             if app == "Firefox":
-                url = match_tab(title, channel, firefox_tabs(), _HIDDEN_NOW)
+                tabs = firefox_tabs()
+                url = match_tab(title, channel, tabs, _HIDDEN_NOW, skip_youtube=pirate or not channel)
                 if url:
-                    info = {"url": url, "src": "вкладка Firefox"}
+                    info = {"url": url, "src": "вкладка Firefox",
+                            "page": next((t for t, u in tabs if u == url), "")}
         except Exception as e:
             err = f"Firefox: {type(e).__name__}"
         vid = None
@@ -2218,6 +2227,10 @@ def add_video_link(act, info):
 
 def build_video_activity(track, cfg, thumb=None):
     title, channel = track["title"], track["artist"]
+    info = VIDEO_LINKS.get(track)
+    if not channel and info and not is_youtube(info.get("url")):
+        # сайт с аниме/кино: вместо «Firefox» — серия из заголовка вкладки, иначе имя сайта
+        channel = clean_video_title(info.get("page") or "")["episode"] or site_name(info.get("url"))
     act = {
         "type": 3,                    # «Смотрит»
         "status_display_type": 2,     # в списке участников — название ролика
@@ -2226,7 +2239,6 @@ def build_video_activity(track, cfg, thumb=None):
         "assets": {"large_text": fit(track.get("app") or "YouTube")},
         "instance": False,
     }
-    info = VIDEO_LINKS.get(track)
     # превью с YouTube → постер тайтла → картинка, которую дал сам сайт (часто кадр или реклама)
     img = ((info or {}).get("thumb") or TITLE_POSTERS.get(track) or thumb
            or (cfg.get("video_image") or "").strip())

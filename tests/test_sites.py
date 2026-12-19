@@ -32,6 +32,31 @@ check("скрытый сайт открыт — не гадаем",
 jo = [("YouTube", "https://www.youtube.com/"),
       ("Невероятные приключения ДжоДжо / JoJo no Kimyou na Bouken смотреть онлайн", "https://old.yummyani.me/catalog/item/jojo")]
 check("падежи не мешают найти вкладку", vd.match_tab("Невероятное приключение ДжоДжо", "", jo, H), jo[1][1])
+# Скриншот: смотрю на YummyAnime, а в Firefox открыта и серия на YouTube с тем же названием.
+# Раньше бралась вкладка YouTube (совпала дословно): «Смотрит YouTube», её превью и длина 23:42.
+jo2 = [("Невероятное приключение ДжоДжо 1 серия [озвучка] - YouTube", "https://www.youtube.com/watch?v=abcdefghijk"),
+       ("Невероятные приключения ДжоДжо 1 сезон 5 серия смотреть онлайн — YummyAnime",
+        "https://yummyanime.tv/catalog/item/jojo/video/5")]
+check("без канала — не вкладка YouTube (YouTube первая)",
+      vd.match_tab("Невероятное приключение ДжоДжо", "", jo2, H, skip_youtube=True), jo2[1][1])
+check("без канала — не вкладка YouTube (YouTube вторая)",
+      vd.match_tab("Невероятное приключение ДжоДжо", "", jo2[::-1], H, skip_youtube=True), jo2[1][1])
+check("без канала и без другой вкладки — ничего",
+      vd.match_tab("Невероятное приключение ДжоДжо", "", jo2[:1], H, skip_youtube=True), None)
+check("ролик с каналом — вкладка YouTube как раньше",
+      vd.match_tab("Невероятное приключение ДжоДжо 1 серия [озвучка]", "Канал", jo2, H), jo2[0][1])
+check("YouTube: www, music, m, youtu.be",
+      [vd.is_youtube(u) for u in ("https://www.youtube.com/watch?v=x", "https://music.youtube.com/watch?v=x",
+                                   "https://m.youtube.com/x", "https://youtu.be/x")], [True] * 4)
+check("не YouTube: yummyanime, notyoutube.com",
+      [vd.is_youtube(u) for u in ("https://yummyanime.tv/x", "https://notyoutube.com/x", "")], [False] * 3)
+real_tabs, vd.firefox_tabs = vd.firefox_tabs, lambda: jo2
+vd.VIDEO_LINKS._find(("Невероятное приключение ДжоДжо", ""), "Firefox")
+vd.firefox_tabs = real_tabs
+got = vd.VIDEO_LINKS.cache.pop(("Невероятное приключение ДжоДжо", ""), {})
+check("поиск ссылки: вкладка YummyAnime, без превью и длины с YouTube",
+      (got.get("url"), got.get("page"), got.get("thumb"), got.get("length")),
+      (jo2[1][1], jo2[1][0], None, None))
 check("название сайта Rutube", vd.site_name("https://rutube.ru/video/abc/"), "Rutube")
 check("название сайта Jut.su", vd.site_name("https://jut.su/x"), "Jut.su")
 check("незнакомый сайт — адресом", vd.site_name("https://www.anime-sama.fr/x"), "anime-sama.fr")
@@ -132,6 +157,12 @@ fa = vd.build_video_activity(ff, {}, thumb="https://example.com/ad.jpg")
 check("Firefox + YummyAnime: Смотрит YummyAnime", fa["name"], "YummyAnime")
 check("Firefox + YummyAnime: постер, а не картинка сайта", fa["assets"]["large_image"],
       "https://shikimori.io/system/animes/original/14719.jpg")
+check("Firefox + YummyAnime: вместо «Firefox» — сайт", fa["state"], "⏸ На паузе · YummyAnime")
+vd.VIDEO_LINKS.cache[(ff["title"], "")]["page"] = jo2[1][0]
+fb = vd.build_video_activity(dict(ff, playing=True), {"badge": "app"})
+check("Firefox + YummyAnime: серия из заголовка вкладки", fb["state"], "1 сезон · 5 серия")
+check("Firefox + YummyAnime: значок сайта, а не YouTube", "yummyani.me" in fb["assets"].get("small_image", ""), True)
+check("Firefox + YummyAnime: кнопка ведёт на серию", fb["buttons"][0]["url"], "https://old.yummyani.me/catalog/item/jojo")
 yt = {"app": "Firefox", "title": "Какой-то ролик", "artist": "Канал", "album": "", "playing": True,
       "time": 1, "length": 0, "src": "firefox"}
 vd.VIDEO_LINKS.cache[("Какой-то ролик", "Канал")] = {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
