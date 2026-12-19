@@ -374,6 +374,9 @@ async def _smtc_read():
             title = (props.title or "").strip()
             if not title:
                 continue
+            app_id = s.source_app_user_model_id or ""
+            if app_label(app_id) in BROWSERS and is_browser_placeholder(title):
+                continue                                   # «A site is playing media» — не ролик
             artist = (props.artist or props.album_artist or "").strip()
             artist = re.sub(r"\s*-\s*Topic$", "", artist)          # YouTube «Кино - Topic»
             if not artist and " - " in title:
@@ -395,7 +398,6 @@ async def _smtc_read():
             except Exception:
                 pass
 
-            app_id = s.source_app_user_model_id or ""
             cover_file = ""
             if app_label(app_id) in BROWSERS:              # превью ролика (YouTube и т.п.)
                 cover_file = await _thumb_file(props, (app_id, title, artist))
@@ -1062,6 +1064,17 @@ APP_ICON_KEYS = {
     "SoundCloud": "soundcloud", "Медиаплеер": "mediaplayer", MP3P_APP: "mp3player",
 }
 BROWSERS = {"Chrome", "Edge", "Firefox", "Opera", "Яндекс Браузер"}
+
+# Служебная подпись браузера, когда сайт не сообщил название (Edge: «A site is playing media»).
+# Это не ролик: без фильтра по ней искался «одноимённый» ролик на YouTube.
+BROWSER_PLACEHOLDER = re.compile(
+    r"^\s*(a\s+)?(web\s*)?site\s+is\s+playing\s+(media|audio|video|sound)\W*$"
+    r"|^\s*(веб[- ]?)?сайт\s+воспроизводит\s+(мультимедиа|медиа\w*|аудио|видео|звук)\w*\W*$",
+    re.I)
+
+
+def is_browser_placeholder(title):
+    return bool(BROWSER_PLACEHOLDER.match(title or ""))
 
 
 # Значки по ссылке — работают сразу, ничего не надо загружать в Discord.

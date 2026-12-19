@@ -140,5 +140,12 @@ check("видео: в окне есть трек", (msg["track"] or {}).get("tit
 check("видео: превью для окна", (msg["track"] or {}).get("cover_url"),
       "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg")
 
+# ── заглушка браузера вместо названия ролика ──
+for t in ("A site is playing media", "a site is playing audio", "Site is playing media.",
+          "Сайт воспроизводит мультимедиа", "Сайт воспроизводит медиаконтент"):
+    check("заглушка: " + t, vd.is_browser_placeholder(t), True)
+for t in ("Rick Astley - Never Gonna Give You Up", "Why a site is playing media in Edge", ""):
+    check("не заглушка: " + t, vd.is_browser_placeholder(t), False)
+
 print("ИТОГ:", "ошибок нет" if not fails else f"ошибки: {fails}")
 sys.exit(1 if fails else 0)
