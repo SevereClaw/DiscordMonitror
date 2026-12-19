@@ -120,12 +120,34 @@ jobs:
           Stop-Process -Id $p.Id -Force
           Write-Host "OK: Music-Discord.exe runs"
 
+      - name: Smoke test - already connected to Discord (real start path, window must not hang)
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          $dir = Join-Path $env:APPDATA "VLCDiscord"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Set-Content -Path (Join-Path $dir "config.json") -Value '{"client_id": "123456789012345678", "tray_hint_shown": true}'
+          Remove-Item (Join-Path $dir "crash.log") -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath "dist\Music-Discord.exe" -PassThru
+          Start-Sleep -Seconds 15
+          python -c "import base64,io,sys; from PIL import ImageGrab; b=io.BytesIO(); ImageGrab.grab().save(b,'PNG'); print('SHOT desktop.png', base64.b64encode(b.getvalue()).decode())"
+          $p.Refresh()
+          $log = Join-Path $dir "crash.log"
+          if (Test-Path $log) { Write-Host "---- crash.log ----"; Get-Content $log -Encoding utf8 }
+          if ($p.HasExited) { Write-Error "Music-Discord.exe closed by itself (code $($p.ExitCode))"; exit 1 }
+          if (-not $p.Responding) { Write-Error "Music-Discord.exe window is not responding"; Stop-Process -Id $p.Id -Force; exit 1 }
+          Stop-Process -Id $p.Id -Force
+          Remove-Item (Join-Path $dir "config.json")
+          Write-Host "OK: runs with a saved connection, window responds"
+
       - uses: actions/upload-artifact@v4
         with:
           name: Music-Discord
           path: dist/Music-Discord.exe
 
       - name: Publish release
+        if: github.ref == 'refs/heads/main'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

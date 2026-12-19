@@ -51,6 +51,37 @@ UPDATE_REPO = "SevereClaw/DiscordMonitror"
 UPDATE_ASSET = "Music-Discord.exe"
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "VLCDiscord")
 CFG_PATH = os.path.join(CFG_DIR, "config.json")
+CRASH_LOG = os.path.join(CFG_DIR, "crash.log")
+
+
+def log_crash(where, exc=None):
+    """Ошибку — в crash.log (окна консоли у программы нет, иначе падение не оставляет следа)."""
+    import traceback
+    try:
+        os.makedirs(CFG_DIR, exist_ok=True)
+        text = "".join(traceback.format_exception(*exc)) if exc else traceback.format_exc()
+        with open(CRASH_LOG, "a", encoding="utf-8") as f:
+            f.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} · {where} · "
+                    f"сборка {updater.current_build() or '?'} · {sys.platform}\n{text}")
+        if os.path.getsize(CRASH_LOG) > 512 * 1024:          # не копим бесконечно
+            with open(CRASH_LOG, "r+", encoding="utf-8", errors="replace") as f:
+                tail = f.read()[-256 * 1024:]
+                f.seek(0), f.truncate(), f.write(tail)
+    except Exception:
+        pass
+
+
+def install_crash_log():
+    sys.excepthook = lambda *e: log_crash("main", e)
+    threading.excepthook = lambda a: log_crash(f"поток {a.thread.name if a.thread else '?'}",
+                                               (a.exc_type, a.exc_value, a.exc_traceback))
+    try:                                   # падение внутри Windows/Tk (не Python) — тоже в файл
+        import faulthandler
+        os.makedirs(CFG_DIR, exist_ok=True)
+        install_crash_log.fh = open(CRASH_LOG, "a", encoding="utf-8")
+        faulthandler.enable(install_crash_log.fh)
+    except Exception:
+        pass
 VLCRC = os.path.join(os.environ.get("APPDATA", ""), "vlc", "vlcrc")
 AUDIO_EXT = r"\.(mp3|flac|wav|m4a|ogg|opus|aac|wma|mp4|mkv|webm)$"
 
@@ -5823,4 +5854,11 @@ if __name__ == "__main__":
             except Exception:
                 pass
         sys.exit(0)
-    App().mainloop()
+    install_crash_log()
+    try:
+        app = App()
+        app.report_callback_exception = lambda *e: log_crash("окно", e)
+        app.mainloop()
+    except Exception:
+        log_crash("запуск")
+        raise
