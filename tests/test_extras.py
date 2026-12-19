@@ -225,5 +225,15 @@ for t in ("A site is playing media", "a site is playing audio", "Site is playing
 for t in ("Rick Astley - Never Gonna Give You Up", "Why a site is playing media in Edge", ""):
     check("не заглушка: " + t, vd.is_browser_placeholder(t), False)
 
+# ── вкладка с роликом, который не запускали: «на паузе» не показываем ──
+w3 = vd.Worker(dict(cfg, show_paused=True), __import__("queue").Queue(), h, None)
+tab = {"title": "Свагганатор", "artist": "jamside", "album": "", "src": "chrome", "app": "Chrome",
+       "playing": False, "time": 0, "length": 600, "via": "smtc"}
+check("не играла — скрыта", w3.drop_unplayed([dict(tab)]), [])
+spot = dict(cur, playing=False)
+check("плеер на паузе — остаётся", len(w3.drop_unplayed([spot])), 1)
+check("заиграла — видна", len(w3.drop_unplayed([dict(tab, playing=True)])), 1)
+check("потом пауза — видна", len(w3.drop_unplayed([dict(tab)])), 1)
+
 print("ИТОГ:", "ошибок нет" if not fails else f"ошибки: {fails}")
 sys.exit(1 if fails else 0)

@@ -3493,6 +3493,7 @@ class Worker(threading.Thread):
         self.wake_at = None          # когда проснуться к следующей строке текста
         self.last_src = None
         self.sessions = []
+        self.seen_playing = {}       # вкладки браузера, которые реально играли (ключ → когда)
         # вторая карточка — «Смотрит» (режим «обе карточки»)
         self.vipc, self.v_key, self.v_start, self.v_shown = None, None, None, False
         self.v_note, self.v_cover = "", ""
@@ -3590,6 +3591,29 @@ class Worker(threading.Thread):
                  if not any(i in c["app"].lower() or i in c["src"].lower() for i in ignore)]
         return cands, http_ok
 
+    def drop_unplayed(self, cands):
+        """Вкладка браузера, где ролик только открыт (не запускали, автоплей заблокирован),
+        видна в медиасессиях Windows «на паузе». Такую не показываем: на паузе берём
+        только то, что при нас хоть раз играло."""
+        now = time.monotonic()
+        out = []
+        for c in cands:
+            if c.get("via") != "smtc" or c.get("app") not in BROWSERS:
+                out.append(c)
+                continue
+            key = (c["src"], (c.get("title") or "").casefold())
+            if c["playing"]:
+                self.seen_playing[key] = now
+                out.append(c)
+            elif key in self.seen_playing:
+                self.seen_playing[key] = now
+                out.append(c)
+        if len(self.seen_playing) > 300:
+            old = sorted(self.seen_playing, key=self.seen_playing.get)[:150]
+            for k in old:
+                del self.seen_playing[k]
+        return out
+
     def pick(self, cands):
         """Что показывать: то, что играет; при равенстве — то, что уже было в статусе."""
         def rank(c):
@@ -3661,6 +3685,7 @@ class Worker(threading.Thread):
         cands = [fill_video_time(c) for c in cands]
         # скрытые сайты — убираем совсем: ни статуса, ни истории, ни Last.fm
         cands = [c for c in cands if not is_hidden_site(c, self.cfg)]
+        cands = self.drop_unplayed(cands)
         if not self.cfg.get("show_paused"):
             cands = [c for c in cands if c["playing"]]
         self.sessions = [(c["app"], c["artist"], c["title"], c["playing"]) for c in cands]
