@@ -130,6 +130,7 @@ jobs:
           New-Item -ItemType Directory -Force $dir | Out-Null
           Set-Content -Path (Join-Path $dir "config.json") -Value '{"client_id": "123456789012345678", "tray_hint_shown": true}'
           Remove-Item (Join-Path $dir "crash.log") -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $dir "starting.flag") -ErrorAction SilentlyContinue   # первую проверку остановили сами
           if (Get-Process -Name "Music-Discord" -ErrorAction SilentlyContinue) { Write-Error "previous copy still running"; exit 1 }
           $p = Start-Process -FilePath "dist\Music-Discord.exe" -PassThru
           Start-Sleep -Seconds 15

@@ -52,6 +52,9 @@ UPDATE_ASSET = "Music-Discord.exe"
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "VLCDiscord")
 CFG_PATH = os.path.join(CFG_DIR, "config.json")
 CRASH_LOG = os.path.join(CFG_DIR, "crash.log")
+START_MARK = os.path.join(CFG_DIR, "starting.flag")     # есть при старте — прошлый запуск упал сразу
+SAFE_FILE = os.path.join(CFG_DIR, "safe_titlebar.txt")  # номер сборки, в которой включён безопасный режим
+SAFE_TITLEBAR = False                                     # True — стандартный заголовок Windows
 
 
 def log_crash(where, exc=None):
@@ -3937,7 +3940,8 @@ class App(tk.Tk):
         style_titlebar(self)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        self.build_titlebar()             # своя полоса заголовка вместо стандартной Windows
+        if not SAFE_TITLEBAR:
+            self.build_titlebar()         # своя полоса заголовка вместо стандартной Windows
         self.build_scroll()
         self.build_header()
         self.build_now_playing()
@@ -4139,6 +4143,10 @@ class App(tk.Tk):
             if new != st:              # −WS_CAPTION, +WS_THICKFRAME, MINIMIZEBOX, MAXIMIZEBOX, SYSMENU
                 u.SetWindowLongW(hwnd, -16, ctypes.c_long(new - (1 << 32) if new & 0x80000000 else new))
                 u.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0027)   # FRAMECHANGED | NOMOVE | NOSIZE | NOZORDER
+                try:                       # после смены стиля Windows показывает на панели задач перо Tk
+                    self.iconbitmap(default=resource("icon.ico"))
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -5819,6 +5827,10 @@ class App(tk.Tk):
         self.quit_app()
 
     def quit_app(self):
+        try:
+            os.remove(START_MARK)          # сам закрыли — это не падение
+        except OSError:
+            pass
         self.remember_size()
         if self.tray:
             self.tray.stop()
@@ -5855,8 +5867,29 @@ if __name__ == "__main__":
                 pass
         sys.exit(0)
     install_crash_log()
+    try:                                   # прошлый запуск упал в первые секунды — без своей полосы заголовка
+        os.makedirs(CFG_DIR, exist_ok=True)
+        build = str(updater.current_build() or "dev")
+        if os.path.exists(START_MARK):
+            with open(SAFE_FILE, "w") as f:              # до следующей сборки — там попробуем снова
+                f.write(build)
+            log_crash("безопасный режим", (RuntimeError, RuntimeError(
+                "прошлый запуск закрылся в первые 15 секунд — стандартный заголовок Windows"), None))
+        if os.path.exists(SAFE_FILE):
+            with open(SAFE_FILE) as f:
+                SAFE_TITLEBAR = f.read().strip() == build
+        open(START_MARK, "w").close()
+    except Exception:
+        pass
+
+    def started_ok():
+        try:
+            os.remove(START_MARK)
+        except OSError:
+            pass
     try:
         app = App()
+        app.after(15000, started_ok)
         app.report_callback_exception = lambda *e: log_crash("окно", e)
         app.mainloop()
     except Exception:
