@@ -3107,6 +3107,45 @@ C = {
     "accent": "#2f6bff", "accent_h": "#4a82ff", "input": "#0a1022", "hover": "#202b4a",
     "ok": "#35d39a", "warn": "#f2b33d", "err": "#ff5c75", "violet": "#8b7cff",
 }
+CAPTION = "#0f1b3d"                   # полоса заголовка окна — начало градиента шапки, без шва
+
+
+def _colorref(hexcolor):
+    r, g, b = int(hexcolor[1:3], 16), int(hexcolor[3:5], 16), int(hexcolor[5:7], 16)
+    return r | (g << 8) | (b << 16)                  # Windows хранит цвет как 0x00BBGGRR
+
+
+def style_titlebar(win):
+    """Заголовок окна Windows — в цветах оформления. Windows 11: свой цвет полосы, текста и рамки;
+    Windows 10: хотя бы тёмный заголовок. На других системах — ничего."""
+    if os.name != "nt":
+        return
+
+    def apply(ev=None):
+        if ev is not None and ev.widget is not win:  # «показан» приходит и от каждого элемента внутри
+            return
+        try:
+            if ev is None:
+                win.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+            dwm = ctypes.windll.dwmapi
+
+            def put(attr, value):
+                v = ctypes.c_int(value)
+                return dwm.DwmSetWindowAttribute(ctypes.wintypes.HWND(hwnd), attr, ctypes.byref(v),
+                                                 ctypes.sizeof(v))
+            if put(20, 1) != 0:                      # тёмный режим (Windows 10 20H1+ / 11)
+                put(19, 1)                           # то же на старых Windows 10
+            put(35, _colorref(CAPTION))              # цвет полосы — только Windows 11
+            put(36, _colorref(C["cream"]))           # цвет текста
+            put(34, _colorref(C["line"]))            # рамка окна
+        except Exception:
+            pass
+
+    apply()
+    win.bind("<Map>", apply, add="+")               # окно пересоздаётся при показе из трея
+
+
 SERIF = "Segoe UI Semibold"          # заголовки (раньше — Palatino)
 SANS = "Segoe UI"
 
@@ -3282,6 +3321,7 @@ class SetupWizard(tk.Toplevel):
         self.results = queue.Queue()
         self.title("Подключение к Discord")
         self.configure(bg=C["bg"])
+        style_titlebar(self)
         self.resizable(False, False)
         self.transient(app)
         try:
@@ -3486,6 +3526,7 @@ class LastFMDialog(tk.Toplevel):
         self.app, self.cfg, self.token = app, app.cfg, None
         self.title("Last.fm")
         self.configure(bg=C["bg"])
+        style_titlebar(self)
         self.resizable(False, False)
         self.transient(app)
         try:
@@ -3663,6 +3704,7 @@ class CoverDialog(tk.Toplevel):
         self.app, self.track = app, dict(track)
         self.title("Своя обложка")
         self.configure(bg=C["bg"])
+        style_titlebar(self)
         self.resizable(False, False)
         self.transient(app)
         try:
@@ -3834,6 +3876,7 @@ class App(tk.Tk):
         except Exception:
             pass
         self.configure(bg=C["bg"])
+        style_titlebar(self)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.build_scroll()
@@ -5462,6 +5505,7 @@ class App(tk.Tk):
         w = tk.Toplevel(self)
         w.title(title)
         w.configure(bg=C["bg"])
+        style_titlebar(w)
         w.attributes("-topmost", True)
         try:
             w.iconbitmap(resource("icon.ico"))
