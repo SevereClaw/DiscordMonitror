@@ -12,6 +12,7 @@ for m in ["pystray"]:
     sys.modules.setdefault(m, types.ModuleType(m))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import vlc_discord as vd  # noqa: E402
+vd.ANIME_SONGS.get = lambda track: None   # песни из аниме — в test_anime_songs.py; здесь без сети
 
 fails = []
 
@@ -58,6 +59,83 @@ check("время: сегодня", vd.when_text(now - 3600, now), "14:00")
 check("время: вчера", vd.when_text(now - 86400, now), "вчера 15:00")
 check("время: раньше", vd.when_text(now - 5 * 86400, now), "11.12 15:00")
 check("сегодня с полуночи", vd.day_start(now), int(time.mktime(dt.datetime(2026, 12, 16).timetuple())))
+
+# ── аниме в итогах недели ──
+URL = "https://old.yummyani.me/catalog/item/neveroyatnye-priklyucheniya-dzhodzho-1"
+JOJO = "Невероятное приключение ДжоДжо"
+vd.ANIME_EPISODES.now["neveroyatnye-priklyucheniya-dzhodzho-1"] = ("5 серия из 26", time.monotonic())
+vd.ANIME_EPISODES.ep["neveroyatnye-priklyucheniya-dzhodzho-1"] = (JOJO, "5")
+ff = {"app": "Firefox", "title": JOJO, "artist": "", "album": "", "playing": True, "time": 60,
+      "length": 1422, "src": "firefox"}
+check("серия с YummyAnime", vd.watched_episode(ff, {"url": URL}), (JOJO, "5"))
+check("YouTube — не серия", vd.watched_episode(ff, {"url": "https://www.youtube.com/watch?v=x"}), None)
+check("песня — не серия", vd.watched_episode(dict(ff, app="Spotify"), {"url": URL}), None)
+check("серия с AnimeGO — из заголовка вкладки",
+      vd.watched_episode(dict(ff, title="Магическая битва"),
+                         {"url": "https://animego.me/anime/magicheskaya-bitva-2-2489",
+                          "page": "Смотреть Магическая битва 2 сезон 5 серия онлайн бесплатно в HD — AnimeGO"}),
+      ("Магическая битва", "2 сезон · 5 серия"))
+check("сайт с аниме без серии в заголовке — нет", vd.watched_episode(
+    dict(ff, title="Магическая битва"), {"url": "https://animego.me/anime/x", "page": "Магическая битва — AnimeGO"}), None)
+check("засчитана: половина серии", vd.episode_needed(1422), 600)
+check("засчитана: короткая — половина", vd.episode_needed(180), 90)
+check("длина неизвестна — 10 минут", vd.episode_needed(0), 600)
+
+ha = vd.History(os.path.join(os.environ["APPDATA"], "anime.db"))
+for i, ep in enumerate(["1", "2", "3", "3"]):                          # «3» пересмотрел — одна серия
+    ha.add_episode(JOJO, ep, "YummyAnime", 700, mon - 86400 * (i + 1))
+ha.add_episode("Магическая битва", "2 сезон · 5 серия", "AnimeGO", 700, mon - 86400)
+ha.add_episode(JOJO, "4", "YummyAnime", 700, now - 60)                 # эта неделя — не в итогах
+check("серий за неделю (пересмотр не в счёт)", ha.anime_stats(since, until)[0], 4)
+check("больше всего — ДжоДжо", ha.anime_stats(since, until)[1][0], (JOJO, 3))
+check("итоги: только аниме", vd.week_digest(ha, now),
+      f"Итоги недели: 4 серии аниме, больше всего — {JOJO} (3).")
+for i in range(3):
+    ha.add(song, 200, mon - 86400 * (i + 1), -1)
+for i in range(4):                                                     # серия как «трек» — не музыка
+    ha.add(ff, 700, mon - 86400 * (i + 1), -1, "video")
+d = vd.week_digest(ha, now)
+print("   итоги:", d)
+check("итоги: музыка без серий и аниме", d,
+      f"Итоги недели: 10 мин музыки, 3 трека. Чаще всего — Кино (3). Трек недели: Кино — Группа крови."
+      f" Аниме: 4 серии, больше всего — {JOJO} (3).")
+check("история «за всё время» — как раньше, с роликами", ha.totals(since, until)[0], 7)
+hb = vd.History(os.path.join(os.environ["APPDATA"], "one.db"))
+hb.add_episode(JOJO, "1", "YummyAnime", 700, mon - 86400)
+check("итоги: одно аниме", vd.week_digest(hb, now), f"Итоги недели: 1 серия аниме — {JOJO}.")
+
+# старая база без столбца kind и таблицы серий — открывается и считается
+import sqlite3  # noqa: E402
+old_db = os.path.join(os.environ["APPDATA"], "old.db")
+con = sqlite3.connect(old_db)
+con.execute("""CREATE TABLE plays(id INTEGER PRIMARY KEY, ts INTEGER, artist TEXT, title TEXT, album TEXT,
+               app TEXT, seconds INTEGER, length INTEGER, akey TEXT, tkey TEXT, lastfm INTEGER DEFAULT -1)""")
+for i in range(3):
+    con.execute("INSERT INTO plays(ts, artist, title, seconds, akey, tkey) VALUES (?,?,?,?,?,?)",
+                (int(mon - 86400 * (i + 1)), "Кино", "Звезда", 200, "кино", "звезда"))
+con.commit()
+con.close()
+hc = vd.History(old_db)
+check("старая база: музыка считается", hc.totals(since, until, music=True)[0], 3)
+
+# рабочий поток: серия засчитывается после половины (часы подкручиваем)
+clock = [1000.0]
+real_mono, vd.time.monotonic = vd.time.monotonic, lambda: clock[0]
+fake = types.SimpleNamespace(ep_play=None, history=hb)
+vd.VIDEO_LINKS.cache[(JOJO, "")] = {"url": URL, "src": "вкладка Firefox", "page": "x"}
+before = hb.anime_stats(0)[0]
+for i in range(130):                                                   # 130 × 5 с = 650 с
+    clock[0] += 5
+    vd.Worker.account_episode(fake, dict(ff, playing=i % 20 != 7))     # иногда пауза
+    if i == 60:
+        check("на середине ещё не засчитана", hb.anime_stats(0)[0], before)
+        vd.Worker.account_episode(fake, None)                          # пауза спрятана — не сброс
+check("серия засчитана", hb.anime_stats(0)[0], before + 1)
+for i in range(200):
+    clock[0] += 5
+    vd.Worker.account_episode(fake, ff)
+check("та же серия — один раз", len(hb._q("SELECT * FROM episodes")), 2)
+vd.time.monotonic = real_mono
 
 # ── копирование ──
 vd.YT_MUSIC.cache[("кино", "группа крови")] = {"id": "abc", "url": "https://music.youtube.com/watch?v=abc"}

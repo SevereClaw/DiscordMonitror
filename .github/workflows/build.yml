@@ -68,6 +68,14 @@ jobs:
         env:
           PYTHONIOENCODING: utf-8
         run: python tests/test_covers.py
+      - name: Anime songs (AnimeThemes OP/ED in the status)
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tests/test_anime_songs.py
+      - name: Japanese lyrics in romaji (Windows phonetic analyzer)
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tests/test_romaji.py
       - name: Anime episode on YummyAnime (Firefox IndexedDB, real Firefox values)
         env:
           PYTHONIOENCODING: utf-8
@@ -115,6 +123,7 @@ jobs:
           --hidden-import winrt.windows.foundation.collections
           --hidden-import winrt.windows.storage.streams
           --hidden-import winrt.windows.security.cryptography
+          --hidden-import winrt.windows.globalization
           --hidden-import updater --hidden-import build_info --hidden-import lz4.block
           --log-level WARN
           vlc_discord.py

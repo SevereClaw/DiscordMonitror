@@ -7,6 +7,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import vlc_discord as vd  # noqa: E402
+vd.ANIME_SONGS.get = lambda track: None   # песни из аниме — в test_anime_songs.py; здесь без сети
 
 CASES = [  # исполнитель, название, длительность (с) — как их отдаёт Windows
     ("Rosa Walton", "I Really Want to Stay at Your House", 246),

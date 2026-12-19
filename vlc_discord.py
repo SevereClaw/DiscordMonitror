@@ -11,6 +11,7 @@ import datetime as dt
 import ctypes
 import ctypes.wintypes
 import csv
+import functools
 import hashlib
 import json
 import os
@@ -22,6 +23,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -99,6 +101,8 @@ DEFAULT_CFG = {
     "week_digest": True,        # в начале недели — уведомление «Итоги недели»
     "show_delay": 10,           # показывать новый трек, только если он играет столько секунд
     "lyrics": "off",            # текст песни: off | details | state
+    "romaji": True,             # японские строчки — латиницей
+    "anime_songs": True,        # опенинг/эндинг из аниме — в статусе (AnimeThemes)
     "autostart": False,
     "auto_update": True,        # сама ставит новые сборки с GitHub
     "update_checked": 0,
@@ -1112,7 +1116,7 @@ class Lyrics:
 
 
 # ───────────────────────── шаблоны статуса ─────────────────────────
-TEMPLATE_KEYS = ("title", "artist", "album", "app", "lyrics", "fav", "ab", "skin", "plays")
+TEMPLATE_KEYS = ("title", "artist", "album", "app", "lyrics", "fav", "ab", "skin", "plays", "anime")
 
 
 def plays_text(n):
@@ -1204,14 +1208,209 @@ def app_icon_key(track, cfg, link=None):
     return None
 
 
+# ───────────────────────── японский текст латиницей (ромадзи) ─────────────────────────
+# Чтение слов даёт сама Windows (Windows.Globalization.JapanesePhoneticAnalyzer — без интернета
+# и без словарей в программе), латиница — по Хэпбёрну, как пишут ромадзи песен: «kimi wo».
+_JA = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f々〆ヵヶ]")
+_KANA = {
+    **dict(zip("あいうえお", "a i u e o".split())),
+    **dict(zip("かきくけこ", "ka ki ku ke ko".split())), **dict(zip("がぎぐげご", "ga gi gu ge go".split())),
+    **dict(zip("さしすせそ", "sa shi su se so".split())), **dict(zip("ざじずぜぞ", "za ji zu ze zo".split())),
+    **dict(zip("たちつてと", "ta chi tsu te to".split())), **dict(zip("だぢづでど", "da ji zu de do".split())),
+    **dict(zip("なにぬねの", "na ni nu ne no".split())),
+    **dict(zip("はひふへほ", "ha hi fu he ho".split())), **dict(zip("ばびぶべぼ", "ba bi bu be bo".split())),
+    **dict(zip("ぱぴぷぺぽ", "pa pi pu pe po".split())),
+    **dict(zip("まみむめも", "ma mi mu me mo".split())), **dict(zip("やゆよ", "ya yu yo".split())),
+    **dict(zip("らりるれろ", "ra ri ru re ro".split())), **dict(zip("わゐゑを", "wa i e wo".split())),
+    "ん": "n", "ゔ": "vu", "ゕ": "ka", "ゖ": "ke",
+}
+_SMALL_Y = {"ゃ": "a", "ゅ": "u", "ょ": "o"}
+_SMALL_V = {"ぁ": "a", "ぃ": "i", "ぅ": "u", "ぇ": "e", "ぉ": "o", "ゎ": "a"}
+_PUNCT = {"、": ",", "。": ".", "・": " ", "「": "", "」": "", "『": "", "』": "", "〜": "~", "～": "~",
+          "…": "...", "‥": "..", "　": " "}
+_PARTICLES = {"は", "が", "を", "に", "へ", "で", "と", "も", "の", "や", "か", "ね", "よ", "な", "わ", "さ", "ぞ",
+              "ぜ", "から", "まで", "より", "って", "けど", "だけ", "しか", "ばかり", "など", "には", "では", "とは",
+              "にも", "でも", "へと", "かな", "よね", "のに", "ので", "けれど"}
+_SAY_AS = {"は": "wa", "へ": "e", "を": "wo"}     # частицы читаются не так, как пишутся
+_COPULA = {"だ", "です", "でした", "だった", "じゃ", "でしょう", "だろう"}
+
+
+def has_japanese(text):
+    return bool(_JA.search(text or ""))
+
+
+def kana_romaji(text):
+    """«きょう» → «kyou», «カンガエテル» → «kangaeteru», «うっせぇ» → «ussee»."""
+    out, double = [], False
+    for ch in unicodedata.normalize("NFKC", text or ""):
+        if "ァ" <= ch <= "ヶ":                        # катакана → хирагана
+            ch = chr(ord(ch) - 0x60)
+        prev = out[-1] if out else ""
+        if ch == "っ":
+            double = True
+            continue
+        if ch == "ー":                                # долгий звук: повторить гласную
+            v = next((c for c in reversed(prev) if c in "aiueo"), "")
+            if out:
+                out[-1] += v
+            continue
+        if ch in _SMALL_Y and prev.endswith("i") and len(prev) > 1:
+            base = prev[:-1]                         # ki+ゃ → kya, shi+ゃ → sha, chi → cha, ji → ja
+            out[-1] = base + ("" if base.endswith(("sh", "ch", "j")) else "y") + _SMALL_Y[ch]
+            continue
+        if ch in _SMALL_V and out:
+            v = _SMALL_V[ch]
+            if prev in ("fu", "vu"):
+                out[-1] = prev[0] + v                # ふぁ → fa
+            elif prev in ("te", "de") and v in "iu":
+                out[-1] = prev[0] + v                # てぃ → ti
+            elif prev in ("to", "do") and v == "u":
+                out[-1] = prev[0] + "u"              # とぅ → tu
+            elif prev in ("shi", "chi", "ji") and v == "e":
+                out[-1] = prev[:-1] + "e"            # しぇ → she
+            elif prev == "u" and v in "ieo":
+                out[-1] = "w" + v                    # うぃ → wi
+            else:
+                out[-1] += v                         # うっせぇ → ussee
+            continue
+        r = _KANA.get(ch) or ("y" + _SMALL_Y[ch] if ch in _SMALL_Y else _SMALL_V.get(ch) or _PUNCT.get(ch, ch))
+        if double:
+            if r[:1].isalpha() and r[0] not in "aiueon":
+                r = ("t" if r.startswith("ch") else r[0]) + r
+            double = False
+        out.append(r)
+    return "".join(out)
+
+
+def romaji_words(words):
+    """[(как написано, чтение, начало фразы)] от анализатора → «watashi wa kyou mo kimi no koto wo»."""
+    parts, prev, carry = [], "", False
+    for disp, yomi, start in words:
+        d = unicodedata.normalize("NFKC", disp or "")
+        if not d.strip():
+            parts.append(" ")
+            prev, carry = "", False
+            continue
+        if not has_japanese(d):                      # латиница, цифры, знаки — как есть
+            glue = not d[0].isalnum() and d[0] not in "(\"'"
+            parts.append(("" if glue else " ") + "".join(_PUNCT.get(c, c) for c in d))
+            prev, carry = "", False
+            continue
+        kana = yomi if yomi and not has_kanji(yomi) else d
+        if not start and d in _SAY_AS:
+            r, space = _SAY_AS[d], True
+        else:
+            r = kana_romaji(kana)
+            after_noun = bool(prev) and (has_kanji(prev[-1]) or "ァ" <= prev[-1] <= "ヶ")
+            if d == "って" and prev and has_kanji(prev[-1]):
+                space = False                        # 言って — «itte», а не цитата «tte»
+            elif d in _COPULA and after_noun:
+                space = True                         # 未来だ — «mirai da»
+            else:
+                space = start or d in _PARTICLES
+        if carry and r[:1].isalpha() and r[0] not in "aiueon":
+            r = ("t" if r.startswith("ch") else r[0]) + r     # っ на стыке слов — удвоить согласную
+            space = False
+        if r[:1].isalnum():
+            r = (" " if space and parts else "") + r
+        parts.append(r)                              # 、。 — к предыдущему слову
+        prev, carry = d, kana.endswith(("っ", "ッ"))
+    return re.sub(r"\s+", " ", "".join(parts)).strip()
+
+
+def has_kanji(text):
+    return bool(re.search(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff々]", text or ""))
+
+
+class _JaAnalyzer:
+    """Анализатор Windows — однопоточный объект COM (STA): из потоков программы (MTA) Windows его
+    не даёт («Activating a single-threaded class from MTA»). Поэтому у него свой поток в STA."""
+    def __init__(self):
+        self.q = queue.Queue()
+        self.thread = None
+        self.lock = threading.Lock()
+
+    def words(self, text, timeout=5):
+        with self.lock:
+            if self.thread is None:
+                self.thread = threading.Thread(target=self._run, daemon=True, name="ja-analyzer")
+                self.thread.start()
+        box, done = {}, threading.Event()
+        self.q.put((text, box, done))
+        if not done.wait(timeout):
+            raise TimeoutError("анализатор Windows не ответил")
+        if "error" in box:
+            raise box["error"]
+        return box["words"]
+
+    @staticmethod
+    def _sta():
+        try:
+            from winrt.runtime import init_apartment, ApartmentType
+            init_apartment(ApartmentType.SINGLE_THREADED)
+        except ImportError:                              # старый winrt — напрямую через Windows
+            ctypes.windll.combase.RoInitialize(0)        # RO_INIT_SINGLETHREADED
+
+    def _run(self):
+        start_error = None
+        try:
+            self._sta()
+            from winrt.windows.globalization import JapanesePhoneticAnalyzer
+        except Exception as e:
+            start_error = e
+        while True:
+            text, box, done = self.q.get()
+            try:
+                if start_error:
+                    raise start_error
+                box["words"] = [(w.display_text, w.yomi_text, w.is_phrase_start)
+                                for w in JapanesePhoneticAnalyzer.get_words(text)]
+            except Exception as e:
+                box["error"] = e
+            done.set()
+
+
+_JA_ANALYZER = _JaAnalyzer()
+
+
+def _ja_words(text):
+    """Слова и их чтение — анализатором Windows (не больше 100 знаков за раз)."""
+    words = []
+    for chunk in re.findall(r".{1,100}(?:\s|$)|.{1,100}", text, re.S):
+        words += _JA_ANALYZER.words(chunk)
+    return words
+
+
+ROMAJI_STATUS = {"error": ""}
+
+
+@functools.lru_cache(maxsize=512)
+def romaji(text):
+    """Строчка японской песни латиницей; не японская или Windows не смогла — как есть."""
+    if not has_japanese(text):
+        return text
+    try:
+        out = romaji_words(_ja_words(text))
+        ROMAJI_STATUS["error"] = ""
+    except Exception as e:
+        ROMAJI_STATUS["error"] = f"{type(e).__name__}: {e}"[:80]
+        return text
+    return out or text
+
+
 def build_activity(track, cfg, lyric=None):
-    track = dict(track, lyrics=lyric or "")
+    if lyric and cfg.get("romaji", True):
+        lyric = romaji(lyric)                           # японская песня — латиницей, чтобы друзья прочли
+    song = ANIME_SONGS.get(track) if cfg.get("anime_songs", True) and not is_video(track) else None
+    track = dict(track, lyrics=lyric or "", anime=(song or {}).get("text", ""))
     details = render_tpl(cfg.get("fmt_details", "{title}"), track) or track["title"]
     # ролик без канала (аниме, кино): во второй строке — серия или сайт, а не «Firefox».
     # Сам трек не трогаем: по паре «название + канал» ищутся ссылка и постер.
     shown = dict(track, artist=video_channel(track, VIDEO_LINKS.get(track))) if (
         is_video(track) and not track.get("artist")) else track
     state = render_tpl(cfg.get("fmt_state", "{artist}"), shown) or shown["artist"] or track.get("app") or "VLC"
+    if song and cfg.get("fmt_state", "{artist}") == "{artist}":
+        state += " · " + song["text"]                   # «Eve · OP 1 · Магическая битва»
     if lyric is not None and cfg.get("lyrics", "off") != "off":
         line = "♪ " + lyric if lyric else "♪ ♪ ♪"
         if cfg["lyrics"] == "details":
@@ -1219,6 +1418,8 @@ def build_activity(track, cfg, lyric=None):
         else:
             state = line
     large_text = render_tpl(cfg.get("fmt_large", "{album}"), track) or track.get("app") or "VLC"
+    if song and cfg.get("fmt_large", "{album}") == "{album}":
+        large_text = song["text"]
     act = {
         "type": 2,                    # «Слушает»
         "status_display_type": LIST_SHOWS.get(cfg.get("list_shows", "state"), 1),
@@ -1303,6 +1504,8 @@ def build_activity(track, cfg, lyric=None):
         if bid in BUTTONS and bid != "none" and len(btns) < 2:
             _, label, url = BUTTONS[bid]
             btns.append({"label": label[:32], "url": url.format(q=query)[:512]})
+    if btns and song:                          # песня из аниме — последняя кнопка ведёт на аниме
+        btns[-1:] = [{"label": f"📺 Аниме на {song['site']}", "url": song["url"][:512]}]
     if btns and is_video(track) and ANIME_EPISODES.link((vinfo or {}).get("url")):
         btns = watch_buttons(vinfo)            # аниме — не песня: не «Найти в Яндекс Музыке»
     if btns:
@@ -2444,9 +2647,6 @@ def episode_text(number, title="", total=0):
     return " · ".join(x for x in (ep, (title or "").strip()) if x)
 
 
-SHIKIMORI = "https://shikimori.io"
-
-
 class AnimeEpisodes:
     """«5 серия из 26 · Dio the Invader» и ссылка на Shikimori для вкладки YummyAnime.
     Читает в фоне, отдаёт из кэша."""
@@ -2456,7 +2656,8 @@ class AnimeEpisodes:
         self.lock = threading.Lock()
         self.now = {}               # слаг -> (текст или None, когда проверяли)
         self.busy = set()
-        self.about = {}             # слаг -> ({id MAL, id Shikimori, всего серий}, когда читали)
+        self.about = {}             # слаг -> ({id MAL, id Shikimori, всего серий, название}, когда читали)
+        self.ep = {}                # слаг -> (название аниме, номер серии) — для итогов недели
         self.videos = {}            # id аниме -> ({id видео: номер}, когда читали)
         self.titles = {}            # (id MAL, номер) -> (название или "", когда спросить снова / None)
         self.status = ""
@@ -2476,10 +2677,15 @@ class AnimeEpisodes:
     def get(self, url):
         return self._cached(url)[0]
 
+    def episode(self, url):
+        """(название аниме, номер серии) или None — для итогов недели."""
+        self._cached(url)
+        return self.ep.get(yummy_slug(url))
+
     def link(self, url):
         """Страница аниме на Shikimori или "" (пока не узнали или тайтла там нет)."""
         shiki = (self._cached(url)[1] or {}).get("shiki")
-        return f"{SHIKIMORI}/animes/{shiki}" if shiki else ""
+        return f"{SHIKI}/animes/{shiki}" if shiki else ""
 
     def note(self, url):
         """Для строки состояния в окне: нашлась ли серия и почему нет."""
@@ -2509,7 +2715,8 @@ class AnimeEpisodes:
             ids = info.get("remote_ids") or {}
             mal = int(ids.get("myanimelist_id") or 0)
             hit = ({"mal": mal, "shiki": int(ids.get("shikimori_id") or 0) or mal,
-                    "total": int((info.get("episodes") or {}).get("count") or 0)}, time.monotonic())
+                    "total": int((info.get("episodes") or {}).get("count") or 0),
+                    "name": (info.get("title") or "").strip()}, time.monotonic())
             self.about[slug] = hit
         return hit[0]
 
@@ -2540,7 +2747,7 @@ class AnimeEpisodes:
         return self.titles[key][0]
 
     def _refresh(self, slug):
-        text = None
+        text = ep = None
         try:
             about = self._about(slug)
             hit = yummy_last_watch(firefox_idb("https+++*yumm*", "YummyDB", "animes"), slug)
@@ -2552,16 +2759,187 @@ class AnimeEpisodes:
                 mal = about["mal"]
                 title = self._title(mal, number) if mal and number.isdigit() else ""
                 text = episode_text(number, title, about["total"]) or None
+                ep = (about.get("name") or "", number) if number else None
             self.status = ""
         except Exception as e:                           # нет связи с API — оставим прошлую серию
             self.status = f"{type(e).__name__}: {e}"[:60]
         with self.lock:
+            keep = not text and self.status              # ошибка — оставим прошлую серию
             prev = self.now.get(slug, (None, 0.0))[0]
-            self.now[slug] = (text if text or not self.status else prev, time.monotonic())
+            self.now[slug] = (prev if keep else text, time.monotonic())
+            if not keep:
+                self.ep[slug] = ep
             self.busy.discard(slug)
 
 
 ANIME_EPISODES = AnimeEpisodes()
+
+
+# ───────────────────────── песня из аниме: опенинг или эндинг (AnimeThemes) ─────────────────────────
+# AnimeThemes — открытая база опенингов и эндингов. Нашлась песня с тем же названием и тем же
+# исполнителем — «OP 2 · Магическая битва» (русское название — с Shikimori по id MyAnimeList).
+# Спрашиваем их GraphQL: у песен и исполнителей там есть и латиница, и японское написание.
+ANIMETHEMES_GQL = "https://graphql.animethemes.moe/"
+ANIMETHEMES_SITE = "https://animethemes.moe"
+_AT_SONG = """title { romaji native }
+      performances { as artist { name { main native } } }
+      animethemes { type sequence anime { title { romaji english native } slug year
+        resources { nodes { site externalId } } } }"""
+
+
+def _flat(s):
+    """Для сравнения: без регистра, скобок, знаков и долгот («Kyō» = «Kyou» = «kyo»);
+    японское — сначала латиницей («廻廻奇譚» → «kaikai kitan»)."""
+    if has_japanese(s):
+        s = romaji(s)
+    s = unicodedata.normalize("NFKD", s or "")
+    s = "".join(c for c in s if not unicodedata.combining(c)).casefold()
+    s = re.sub(r"[\(\[（【].*?[\)\]）】]", " ", s)
+    s = re.sub(r"[^\w]+", " ", s)
+    for a, b in (("ou", "o"), ("oo", "o"), ("uu", "u"), ("aa", "a"), ("ii", "i"), ("ee", "e")):
+        s = s.replace(a, b)
+    return s.strip()
+
+
+def _title_keys(title):
+    return {k for k in (_flat(title).replace(" ", ""), _flat(core_title(title)).replace(" ", "")) if k}
+
+
+def _name_keys(name):
+    """«Kenshi Yonezu» → {"kenshiyonezu", "yonezukenshi"}: у японских имён бывает и тот, и другой порядок."""
+    keys = set()
+    for part in [name or ""] + _ARTIST_SPLIT.split(name or ""):
+        toks = _flat(part).split()
+        if toks:
+            keys |= {"".join(toks), "".join(reversed(toks))}
+    return keys
+
+
+def anime_song_pick(songs, artist, title):
+    """Песня из ответа AnimeThemes с тем же названием и тем же исполнителем → её тема в аниме
+    (самое раннее аниме, опенинг раньше эндинга) или None."""
+    want_t, want_a = _title_keys(title), _name_keys(artist)
+    if not want_t or not want_a:
+        return None
+    for s in songs or []:
+        if not isinstance(s, dict):
+            continue
+        t = s.get("title") or {}
+        if not any(_title_keys(x) & want_t for x in (t.get("romaji"), t.get("native")) if x):
+            continue
+        names = set()
+        for p in s.get("performances") or []:
+            n = ((p or {}).get("artist") or {}).get("name") or {}
+            for x in (n.get("main"), n.get("native"), (p or {}).get("as")):
+                names |= _name_keys(x)
+        if names and not names & want_a:
+            continue
+        if not names:                                # исполнитель в базе не записан — тогда только
+            full = _flat(title).replace(" ", "")     # то же длинное название целиком, без приписок
+            if len(full) < 12 or not any(_flat(x).replace(" ", "") == full for x in (t.get("romaji"), t.get("native")) if x):
+                continue
+        themes = [t for t in s.get("animethemes") or [] if isinstance(t, dict) and t.get("anime")]
+        if not themes:
+            continue
+        t = min(themes, key=lambda t: (t["anime"].get("year") or 9999, t.get("type") != "OP", t.get("sequence") or 0))
+        anime = t["anime"]
+        mal = next((int(r.get("externalId") or 0) for r in (anime.get("resources") or {}).get("nodes") or []
+                    if (r or {}).get("site") == "MAL"), 0)
+        name = anime.get("title") or {}
+        kind = {"IN": "Insert"}.get((t.get("type") or "").upper(), (t.get("type") or "").upper() or "OP")
+        return {"kind": kind + (f" {t['sequence']}" if t.get("sequence") else ""),
+                "anime": name.get("english") or name.get("romaji") or "", "slug": anime.get("slug") or "",
+                "mal": mal}
+    return None
+
+
+def animethemes_gql(query, variables):
+    body = json.dumps({"query": query, "variables": variables}).encode()
+    req = urllib.request.Request(ANIMETHEMES_GQL, data=body, headers={
+        "User-Agent": "MusicToDiscord/1.0 (https://github.com/SevereClaw/DiscordMonitror) python-urllib",
+        "Accept": "application/json", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=8) as r:
+        js = json.loads(r.read().decode("utf-8", "replace"))
+    if js.get("errors") and not js.get("data"):
+        raise ValueError(str(js["errors"][0].get("message", "ошибка GraphQL"))[:80])
+    return js.get("data") or {}
+
+
+def animethemes_songs(query):
+    """Песни AnimeThemes: поиск по названию (латиницей)."""
+    data = animethemes_gql("query($q: String!) { search(search: $q) { songs { " + _AT_SONG + " } } }",
+                           {"q": query})
+    return (data.get("search") or {}).get("songs") or []
+
+
+def animethemes_exact(title):
+    """Песни с точно таким названием — японским или латиницей (поиск японское не находит)."""
+    field = "titleNative" if has_japanese(title) else "titleRomaji"
+    data = animethemes_gql("query($t: String!) { songPagination(" + field + ": $t, first: 10) { data { "
+                           + _AT_SONG + " } } }", {"t": title})
+    return (data.get("songPagination") or {}).get("data") or []
+
+
+class AnimeSongs:
+    """Опенинг/эндинг для трека: {"text": "OP 2 · Магическая битва", "url": ...}. Ищет в фоне."""
+    def __init__(self):
+        self.cache, self.busy = {}, set()
+        self.lock = threading.Lock()
+        self.status = ""
+
+    @staticmethod
+    def _key(track):
+        return ((track.get("artist") or "").strip().casefold(), (track.get("title") or "").strip().casefold())
+
+    def get(self, track):
+        title, artist = (track.get("title") or "").strip(), (track.get("artist") or "").strip()
+        if not title or not artist or is_video(track):
+            return None
+        key = self._key(track)
+        with self.lock:
+            hit = self.cache.get(key)
+            if hit is not None and (hit.get("text") or time.time() < hit.get("_retry", 0)):
+                return hit if hit.get("text") else None
+            if key in self.busy:
+                return None
+            self.busy.add(key)
+        threading.Thread(target=self._find, args=(key, title, artist), daemon=True).start()
+        return None
+
+    def pending(self, track):
+        return self._key(track) in self.busy
+
+    def _find(self, key, title, artist):
+        found, retry = None, time.time() + 7 * 86400      # не аниме — не спрашиваем неделю
+        try:
+            query = core_title(title)
+            found = anime_song_pick(animethemes_songs(romaji(query) if has_japanese(query) else query),
+                                    artist, title)
+            if not found:                                  # поиск не нашёл — точное название
+                found = anime_song_pick(animethemes_exact(query), artist, title)
+            if found:
+                name = ""
+                if found["mal"]:
+                    try:
+                        name = (_get_json(f"{SHIKI}/api/animes/{found['mal']}").get("russian") or "").strip()
+                    except Exception:
+                        pass
+                found["text"] = f"{found['kind']} · {name or found['anime']}"
+                found["url"] = (f"{SHIKI}/animes/{found['mal']}" if found["mal"]
+                                else f"{ANIMETHEMES_SITE}/anime/{found['slug']}")
+                found["site"] = "Shikimori" if found["mal"] else "AnimeThemes"
+            self.status = ""
+        except Exception as e:
+            self.status = f"{type(e).__name__}: {e}"[:60]
+            retry = time.time() + 600                      # нет связи — через 10 минут
+        with self.lock:
+            self.cache[key] = found or {"_retry": retry}
+            self.busy.discard(key)
+            if len(self.cache) > 500:
+                self.cache.clear()
+
+
+ANIME_SONGS = AnimeSongs()
 
 
 def video_channel(track, info):
@@ -2571,6 +2949,27 @@ def video_channel(track, info):
         return track.get("artist") or ""
     return (ANIME_EPISODES.get(info["url"]) or clean_video_title(info.get("page") or "")["episode"]
             or site_name(info["url"]))
+
+
+def watched_episode(track, info):
+    """(аниме, серия) ролика для итогов недели или None. YummyAnime — из истории сайта,
+    другие сайты с аниме — из заголовка вкладки («… 5 серия — AnimeGO»)."""
+    url = (info or {}).get("url")
+    if not track or not is_video(track) or not url or is_youtube(url):
+        return None
+    ep = ANIME_EPISODES.episode(url)
+    if ep:
+        return ep[0] or (track.get("title") or "").strip(), ep[1]
+    if site_name(url) in ANIME_SITES:
+        c = clean_video_title(info.get("page") or "")
+        if c["episode"] and c["title"]:
+            return c["title"], c["episode"]
+    return None
+
+
+def episode_needed(length):
+    """Серия засчитана, если посмотрена половина (но не больше 10 минут)."""
+    return min(length / 2, 600) if length and length > 0 else 600
 
 
 def watch_buttons(info):
@@ -2766,40 +3165,64 @@ class History:
             seconds INTEGER, length INTEGER, akey TEXT, tkey TEXT, lastfm INTEGER DEFAULT -1)""")
         self.db.execute("CREATE INDEX IF NOT EXISTS plays_ts ON plays(ts)")
         self.db.execute("CREATE INDEX IF NOT EXISTS plays_track ON plays(akey, tkey)")   # для {plays}
+        try:                        # kind="video" — фильм или серия, а не песня (не в итоги музыки)
+            self.db.execute("ALTER TABLE plays ADD COLUMN kind TEXT DEFAULT ''")
+        except sqlite3.OperationalError:
+            pass                    # уже есть
+        self.db.execute("""CREATE TABLE IF NOT EXISTS episodes(
+            id INTEGER PRIMARY KEY, ts INTEGER, anime TEXT, episode TEXT, site TEXT, seconds INTEGER,
+            akey TEXT)""")
+        self.db.execute("CREATE INDEX IF NOT EXISTS episodes_ts ON episodes(ts)")
         self.db.commit()
 
-    def add(self, track, seconds, ts, lastfm_state):
+    def add(self, track, seconds, ts, lastfm_state, kind=""):
         artist, title = track["artist"].strip(), track["title"].strip()
         with self.lock:
             cur = self.db.execute(
-                "INSERT INTO plays(ts, artist, title, album, app, seconds, length, akey, tkey, lastfm)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO plays(ts, artist, title, album, app, seconds, length, akey, tkey, lastfm, kind)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (int(ts), artist, title, track.get("album", ""), track.get("app", ""), int(seconds),
-                 int(track.get("length") or 0), artist.casefold(), title.casefold(), lastfm_state))
+                 int(track.get("length") or 0), artist.casefold(), title.casefold(), lastfm_state, kind))
             self.db.commit()
             return cur.lastrowid
+
+    def add_episode(self, anime, episode, site, seconds, ts):
+        anime = anime.strip()
+        with self.lock:
+            self.db.execute("INSERT INTO episodes(ts, anime, episode, site, seconds, akey) VALUES (?,?,?,?,?,?)",
+                            (int(ts), anime, str(episode).strip(), site or "", int(seconds), anime.casefold()))
+            self.db.commit()
+
+    def anime_stats(self, since, until=None):
+        """(сколько разных серий, [(аниме, серий)] — больше всего первым). Пересмотр не в счёт."""
+        w, a = self._until(until)
+        n = self._q("SELECT COUNT(DISTINCT akey || '|' || episode) FROM episodes WHERE ts>=?" + w, (since, *a))
+        top = self._q("SELECT MAX(anime), COUNT(DISTINCT episode) FROM episodes WHERE ts>=?" + w +
+                      " GROUP BY akey ORDER BY 2 DESC, MAX(ts) DESC", (since, *a))
+        return n[0][0], top
 
     def _q(self, sql, args=()):
         with self.lock:
             return self.db.execute(sql, args).fetchall()
 
     @staticmethod
-    def _until(until):
-        return (" AND ts<?", (int(until),)) if until else ("", ())
+    def _until(until, music=False):
+        w, a = (" AND ts<?", (int(until),)) if until else ("", ())
+        return (w + " AND kind<>'video'", a) if music else (w, a)    # music — без фильмов и серий
 
-    def totals(self, since, until=None):
-        w, a = self._until(until)
+    def totals(self, since, until=None, music=False):
+        w, a = self._until(until, music)
         r = self._q("SELECT COUNT(*), COALESCE(SUM(seconds),0), COUNT(DISTINCT NULLIF(akey,''))"
                     " FROM plays WHERE ts>=?" + w, (since, *a))
         return r[0]
 
-    def top_artists(self, since, n=5, until=None):
-        w, a = self._until(until)
+    def top_artists(self, since, n=5, until=None, music=False):
+        w, a = self._until(until, music)
         return self._q("SELECT MAX(artist), COUNT(*) FROM plays WHERE ts>=? AND akey<>''" + w +
                        " GROUP BY akey ORDER BY 2 DESC, MAX(ts) DESC LIMIT ?", (since, *a, n))
 
-    def top_tracks(self, since, n=5, until=None):
-        w, a = self._until(until)
+    def top_tracks(self, since, n=5, until=None, music=False):
+        w, a = self._until(until, music)
         return self._q("SELECT MAX(artist), MAX(title), COUNT(*) FROM plays WHERE ts>=?" + w +
                        " GROUP BY akey, tkey ORDER BY 3 DESC, MAX(ts) DESC LIMIT ?", (since, *a, n))
 
@@ -2847,22 +3270,29 @@ def last_week(now=None):
 
 
 def week_digest(history, now=None):
-    """«Итоги недели: 14 ч 20 мин музыки, 210 треков. Чаще всего — Кино (35)». None — слушал мало."""
+    """«Итоги недели: 14 ч 20 мин музыки, 210 треков. Чаще всего — Кино (35). Аниме: 12 серий,
+    больше всего — ДжоДжо (8)». None — за неделю почти ничего."""
     since, until, _ = last_week(now)
-    count, secs, _artists = history.totals(since, until)
-    if count < 3:
-        return None
-    h, m = divmod(int(secs) // 60, 60)
-    dur = f"{h} ч {m} мин" if h else f"{m} мин"
-    text = f"Итоги недели: {dur} музыки, {count} {plural(count, 'трек', 'трека', 'треков')}."
-    top = history.top_artists(since, 1, until)
-    if top and top[0][0]:
-        text += f" Чаще всего — {top[0][0]} ({top[0][1]})."
-    tracks = history.top_tracks(since, 1, until)
-    if tracks and tracks[0][2] > 1:
-        a, t, n = tracks[0]
-        text += f" Трек недели: {(a + ' — ') if a else ''}{t}."
-    return text
+    count, secs, _artists = history.totals(since, until, music=True)
+    text = ""
+    if count >= 3:
+        h, m = divmod(int(secs) // 60, 60)
+        dur = f"{h} ч {m} мин" if h else f"{m} мин"
+        text = f"Итоги недели: {dur} музыки, {count} {plural(count, 'трек', 'трека', 'треков')}."
+        top = history.top_artists(since, 1, until, music=True)
+        if top and top[0][0]:
+            text += f" Чаще всего — {top[0][0]} ({top[0][1]})."
+        tracks = history.top_tracks(since, 1, until, music=True)
+        if tracks and tracks[0][2] > 1:
+            a, t, n = tracks[0]
+            text += f" Трек недели: {(a + ' — ') if a else ''}{t}."
+    eps, top = history.anime_stats(since, until)
+    if eps:
+        n = f"{eps} {plural(eps, 'серия', 'серии', 'серий')}"
+        anime = (f" — {top[0][0]}." if len(top) == 1 else
+                 f", больше всего — {top[0][0]} ({top[0][1]}).")
+        text += f" Аниме: {n}{anime}" if text else f"Итоги недели: {n} аниме{anime}"
+    return text or None
 
 
 def when_text(ts, now=None):
@@ -3045,6 +3475,7 @@ class Worker(threading.Thread):
         self.history = history
         self.lastfm = lastfm
         self.play = None               # текущее прослушивание для истории
+        self.ep_play = None            # текущая серия аниме — для итогов недели
         self.stop_ev = threading.Event()
         self.hidden = False            # режим «невидимки»
         self.hidden_until = 0          # невидимка на время: до какого момента (time.time), 0 — пока не выключат
@@ -3198,10 +3629,31 @@ class Worker(threading.Thread):
             if self.history:
                 lf = 0 if (self.lastfm and self.lastfm.enabled() and track["artist"]
                            and not track.get("pirate")) else -1     # фильм/серия — не песня
-                self.history.add(track, p["listened"], p["started"], lf)
+                self.history.add(track, p["listened"], p["started"], lf,
+                                 "video" if TITLE_POSTERS.wanted(track) else "")
                 self.q.put({"cmd": "played"})
                 if lf == 0:
                     self.lastfm.flush()
+
+    def account_episode(self, track):
+        """Серия аниме: посмотрел половину (до 10 минут) — в историю для итогов недели."""
+        info = VIDEO_LINKS.get(track) if track else None
+        ep = watched_episode(track, info)
+        now = time.monotonic()
+        e = self.ep_play
+        if not ep:                     # пауза (её могут прятать) или вкладка закрыта — не сбрасываем
+            return
+        if not e or e["ep"] != ep:
+            self.ep_play = {"ep": ep, "last": now, "watched": 0.0, "logged": False, "started": time.time()}
+            return
+        step = now - e["last"]
+        e["last"] = now
+        if track["playing"] and step < 10:
+            e["watched"] += step
+        if not e["logged"] and e["watched"] >= episode_needed(track.get("length")):
+            e["logged"] = True
+            if self.history:
+                self.history.add_episode(ep[0], ep[1], site_name(info["url"]), e["watched"], e["started"])
 
     def tick(self):
         self.tick_vpn()
@@ -3236,6 +3688,10 @@ class Worker(threading.Thread):
         self.tick_video(vid_card, has_vid and multi in ("both", "video"))
         track = self.pick(main)
         self.account(track)            # в историю — даже в режиме невидимки
+        try:                           # серия аниме — в любом режиме карточек
+            self.account_episode(vid_card or (self.pick(video) if video else None))
+        except Exception:
+            self.ep_play = None
 
         if not track:
             self.hide_activity()
@@ -3317,7 +3773,8 @@ class Worker(threading.Thread):
                (bool(VIDEO_LINKS.get(track)), TITLE_POSTERS.get(track),
                 video_channel(track, VIDEO_LINKS.get(track)),
                 ANIME_EPISODES.link((VIDEO_LINKS.get(track) or {}).get("url"))) if is_video(track) else
-               bool(YT_MUSIC.get(track)) if self.cfg.get("ytmusic", True) else None)
+               bool(YT_MUSIC.get(track)) if self.cfg.get("ytmusic", True) else None,
+               (ANIME_SONGS.get(track) or {}).get("text") if self.cfg.get("anime_songs", True) else None)
         start = int(time.time()) - track["time"]
         seeked = (track["length"] > 0 and self.last_start is not None
                   and abs(start - self.last_start) > 3)
@@ -3361,6 +3818,12 @@ class Worker(threading.Thread):
                 (" ✓" if image_ok(file_cover) else " ✗ Discord не принял") if file_cover else
                 (" — загружаю…" if not FILE_COVERS.last_error
                  else f" — не вышло ({FILE_COVERS.last_error[:40]})"))
+        if not is_video(track) and self.cfg.get("anime_songs", True) and track.get("artist"):
+            song = ANIME_SONGS.get(track)
+            if song:
+                note += f" · 🎌 {song['text']}"
+            elif ANIME_SONGS.status:
+                note += f" · AnimeThemes: {ANIME_SONGS.status[:30]}"
         bs = getattr(self.ipc, "buttons_state", "") if self.ipc else ""
         if bs == "ok":
             note += " · кнопки ✓ (видят друзья, не ты)"
@@ -4183,6 +4646,8 @@ class Tray:
             pass
 
     def notify(self, text):
+        if len(text) > 255:            # длиннее Windows не покажет совсем (а не обрежет)
+            text = text[:254] + "…"
         try:
             self.icon.notify(text, APP_NAME)
         except Exception:
@@ -4981,11 +5446,14 @@ class App(tk.Tk):
         self.tg_cover = PToggle(box, "Искать обложки альбомов в интернете", self.cfg["covers"], self.save_opts)
         self.tg_ytm = PToggle(box, "Искать трек на YouTube Music (обложка и ссылка в названии)",
                               self.cfg.get("ytmusic", True), self.save_opts)
+        self.tg_anime = PToggle(box, "Песни из аниме: «OP 1 · Магическая битва» (AnimeThemes)",
+                                self.cfg.get("anime_songs", True), self.save_opts)
         self.tg_ffirst = PToggle(box, "Сначала обложка из файла, iTunes — запасной",
                                  self.cfg.get("cover_order", "itunes") == "file", self.save_opts)
         self.tg_pause = PToggle(box, "Показывать, когда на паузе", self.cfg["show_paused"], self.save_opts)
         self.tg_auto = PToggle(box, "Запускать вместе с Windows", self.cfg["autostart"], self.save_opts)
-        for t in (self.tg_fcover, self.tg_cover, self.tg_ytm, self.tg_ffirst, self.tg_pause, self.tg_auto):
+        for t in (self.tg_fcover, self.tg_cover, self.tg_ytm, self.tg_anime, self.tg_ffirst, self.tg_pause,
+                  self.tg_auto):
             t.pack(fill="x", pady=2)
 
         drow = tk.Frame(box, bg=C["panel"])
@@ -5027,6 +5495,9 @@ class App(tk.Tk):
                            "так что на быстрых песнях отдельные строки проскочат.",
                  bg=C["panel"], fg=C["muted"], font=(SANS, 8), wraplength=470,
                  justify="left").pack(anchor="w", pady=(2, 0))
+        self.tg_romaji = PToggle(box, "Японские песни — латиницей (ромадзи), чтобы друзья прочли",
+                                 self.cfg.get("romaji", True), self.save_romaji)
+        self.tg_romaji.pack(anchor="w", pady=(6, 0))
 
         tk.Frame(box, bg=C["line"], height=1).pack(fill="x", pady=10)
         PButton(box, "⚙  Настроить VLC", self.setup_vlc).pack(fill="x")
@@ -5777,6 +6248,10 @@ class App(tk.Tk):
             self.cfg["pause_hide_min"] = v
             save_cfg(self.cfg)
 
+    def save_romaji(self):
+        self.cfg["romaji"] = self.tg_romaji.value
+        self.push_cfg()
+
     def set_lyrics(self, key):
         for k, t in self.lyr_toggles.items():
             t.value = (k == key)
@@ -5790,6 +6265,7 @@ class App(tk.Tk):
         self.cfg["file_covers"] = self.tg_fcover.value
         self.cfg["cover_order"] = "file" if self.tg_ffirst.value else "itunes"
         self.cfg["ytmusic"] = self.tg_ytm.value
+        self.cfg["anime_songs"] = self.tg_anime.value
         self.cfg["show_paused"] = self.tg_pause.value
         if self.tg_auto.value != self.cfg["autostart"]:
             try:

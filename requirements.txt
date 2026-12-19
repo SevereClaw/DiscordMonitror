@@ -6,4 +6,5 @@ pystray
 pillow
 winrt-Windows.Storage.Streams
 winrt-Windows.Security.Cryptography
+winrt-Windows.Globalization
 lz4

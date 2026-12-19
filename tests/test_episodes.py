@@ -17,6 +17,7 @@ for m in ["pystray"]:
     sys.modules.setdefault(m, types.ModuleType(m))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import vlc_discord as vd  # noqa: E402
+vd.ANIME_SONGS.get = lambda track: None   # песни из аниме — в test_anime_songs.py; здесь без сети
 
 fails = []
 
