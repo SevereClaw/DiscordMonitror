@@ -235,5 +235,23 @@ check("плеер на паузе — остаётся", len(w3.drop_unplayed([s
 check("заиграла — видна", len(w3.drop_unplayed([dict(tab, playing=True)])), 1)
 check("потом пауза — видна", len(w3.drop_unplayed([dict(tab)])), 1)
 
+# ── MP3 Плеер: текст песни в первой строке — название уходит во вторую ──
+song = {"title": "We Gotta Power", "artist": "", "album": "", "src": "mp3player", "app": "MP3 Плеер",
+        "playing": True, "time": 5, "length": 200, "via": "mp3player"}
+a = vd.build_activity(song, dict(cfg, lyrics="details", buttons=[], fmt_state="{artist}"), "未来へゴールさせろ")
+check("строка песни — сверху", a["details"].startswith("♪"), True)
+check("без исполнителя — название, а не «MP3 Плеер»", a["state"], "We Gotta Power")
+check("подсказка — тоже название", a["assets"]["large_text"], "We Gotta Power")
+a = vd.build_activity(dict(song, artist="Kageyama Hironobu"), dict(cfg, lyrics="details", buttons=[], fmt_state="{artist}"), "x")
+check("с исполнителем", a["state"], "We Gotta Power — Kageyama Hironobu")
+a = vd.build_activity(dict(song, artist="Kageyama Hironobu", playing=False), dict(cfg, lyrics="details", buttons=[], fmt_state="{artist}"), "x")
+check("пауза", a["state"], "⏸ На паузе · We Gotta Power — Kageyama Hironobu")
+import json as _j
+os.makedirs(os.path.dirname(vd.MP3P_PATH), exist_ok=True)
+open(vd.MP3P_PATH, "w", encoding="utf-8").write(_j.dumps({"v": 1, "state": "playing", "updated": time.time(),
+    "title": "Kageyama Hironobu — We Gotta Power", "artist": "", "length": 200}))
+r = vd.read_mp3player()
+check("имя файла «Исполнитель — Песня» разобрано", (r["artist"], r["title"]), ("Kageyama Hironobu", "We Gotta Power"))
+
 print("ИТОГ:", "ошибок нет" if not fails else f"ошибки: {fails}")
 sys.exit(1 if fails else 0)

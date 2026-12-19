@@ -491,12 +491,17 @@ def read_mp3player():
     title = (d.get("title") or "").strip()
     if not title:
         return None
+    artist = (d.get("artist") or "").strip()
+    if not artist:                                # без тегов плеер берёт имя файла: «Исполнитель — Песня»
+        m = re.match(r"^(.+?)\s+[—–-]\s+(.+)$", title)
+        if m:
+            artist, title = m.group(1).strip(), m.group(2).strip()
     playing = d.get("state") == "playing"
     pos = float(d.get("position") or 0) + (age if playing else 0)
     length = int(d.get("length") or 0)
     path = d.get("path") or ""
     return {
-        "title": title, "artist": (d.get("artist") or "").strip(), "album": (d.get("album") or "").strip(),
+        "title": title, "artist": artist, "album": (d.get("album") or "").strip(),
         "filename": os.path.basename(path), "path": path,
         "playing": playing, "time": int(min(pos, length) if length else pos), "length": length,
         "src": "mp3player", "app": MP3P_APP, "via": "mp3player",
@@ -1415,9 +1420,14 @@ def build_activity(track, cfg, lyric=None):
         line = "♪ " + lyric if lyric else "♪ ♪ ♪"
         if cfg["lyrics"] == "details":
             details = line
+            # первая строка занята текстом песни — название песни переезжает во вторую,
+            # иначе его не видно нигде (а без исполнителя там было бы просто «MP3 Плеер»)
+            if "{title}" not in cfg.get("fmt_state", "{artist}") and track["title"]:
+                rest = "" if state in (track.get("app"), "VLC") else state
+                state = track["title"] + (" — " + rest if rest else "")
         else:
             state = line
-    large_text = render_tpl(cfg.get("fmt_large", "{album}"), track) or track.get("app") or "VLC"
+    large_text = render_tpl(cfg.get("fmt_large", "{album}"), track) or track["title"] or track.get("app") or "VLC"
     if song and cfg.get("fmt_large", "{album}") == "{album}":
         large_text = song["text"]
     act = {
