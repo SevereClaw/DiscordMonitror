@@ -144,6 +144,12 @@ check("другого аниме в истории нет", vd.yummy_last_watch(
 check("текст серии", vd.episode_text("5", "Dio the Invader"), "5 серия · Dio the Invader")
 check("текст серии без названия", vd.episode_text("5", ""), "5 серия")
 check("не число — как есть", vd.episode_text("OVA", ""), "OVA")
+check("всего серий", vd.episode_text("5", "Dio the Invader", 26), "5 серия из 26 · Dio the Invader")
+check("всего неизвестно (онгоинг)", vd.episode_text("1180", "", 0), "1180 серия")
+check("серия дальше, чем «всего» — без «из»", vd.episode_text("13", "", 12), "13 серия")
+check("фильм: не «1 серия из 1»", vd.episode_text("1", "", 1), "1 серия")
+check("спешл 12.5 — без «из»", vd.episode_text("12.5", "", 24), "12.5 серия")
+check("не число со «всего» — как есть", vd.episode_text("OVA", "", 26), "OVA")
 
 # ── номер серии — из API YummyAnime, название — из MyAnimeList ──
 calls = []
@@ -153,8 +159,13 @@ def fake_json(url, timeout=6):
     calls.append(url)
     if url.endswith("/anime/4700/videos"):
         return {"response": [{"video_id": 460408, "number": "1"}, {"video_id": 460412, "number": "5"}]}
-    if url.endswith("/anime/4700"):
-        return {"response": {"remote_ids": {"myanimelist_id": 14719}}}
+    if url.endswith("/anime/" + SLUG):         # как отвечает api.yani.tv (лишнее убрано)
+        return {"response": {"anime_id": 4700, "anime_url": SLUG,
+                             "episodes": {"count": 26, "aired": 26, "next_date": 0, "prev_date": 0},
+                             "remote_ids": {"shikimori_id": 14719, "myanimelist_id": 14719}}}
+    if url.endswith("/anime/van-pis-tv"):       # онгоинг: всего серий неизвестно; Shikimori = MAL
+        return {"response": {"anime_id": 1512, "episodes": {"count": 0, "aired": 1180},
+                             "remote_ids": {"shikimori_id": 0, "myanimelist_id": 21}}}
     if url.endswith("/anime/14719/episodes/5"):
         return {"data": {"mal_id": 5, "title": "Dio the Invader", "title_romanji": "Shinryakusha Dio"}}
     raise AssertionError(url)
@@ -164,12 +175,34 @@ real_json, vd._get_json = vd._get_json, fake_json
 URL = "https://old.yummyani.me/catalog/item/" + SLUG
 ep = vd.AnimeEpisodes()
 ep._refresh(SLUG)
-check("серия и название", ep.get(URL), "5 серия · Dio the Invader")
-check("строка в окне: серия найдена", ep.note(URL), "серия ✓ (5 серия · Dio the Invader)")
+check("серия из 26 и название", ep.get(URL), "5 серия из 26 · Dio the Invader")
+check("строка в окне: серия найдена", ep.note(URL), "серия ✓ (5 серия из 26 · Dio the Invader)")
 check("строка в окне: не YummyAnime — пусто", ep.note("https://jut.su/x"), "")
+check("ссылка на Shikimori", ep.link(URL), "https://shikimori.io/animes/14719")
+check("не YummyAnime — ссылки нет", ep.link("https://jut.su/x"), "")
 n = len(calls)
 ep._refresh(SLUG)
 check("второй раз — без запросов в интернет", len(calls), n)
+check("за серией — не по id из истории, а по адресу", any(u.endswith("/anime/4700") for u in calls), False)
+OP = "https://old.yummyani.me/catalog/item/van-pis-tv"
+ep._refresh("van-pis-tv")
+check("серии нет в истории — серии нет", ep.get(OP), None)
+check("…а кнопка Shikimori есть (id MAL)", ep.link(OP), "https://shikimori.io/animes/21")
+
+
+def fake_404(url, timeout=6):                      # адрес страницы API не знает — ищем по id
+    if url.endswith("/anime/" + SLUG):
+        raise vd.urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+    if url.endswith("/anime/4700"):
+        return {"response": {"episodes": {"count": 26}, "remote_ids": {"myanimelist_id": 14719}}}
+    return fake_json(url, timeout)
+
+
+vd._get_json = fake_404
+ep404 = vd.AnimeEpisodes()
+ep404._refresh(SLUG)
+check("API не знает адрес — серия по id из истории", ep404.get(URL), "5 серия из 26 · Dio the Invader")
+check("…и это не ошибка", ep404.status, "")
 vd._get_json = real_json
 
 # ── карточка «Смотрит YummyAnime» ──
@@ -177,19 +210,34 @@ vd.ANIME_EPISODES.now[SLUG] = ("5 серия · Dio the Invader", time.monotonic
 tr = {"app": "Firefox", "title": "Невероятное приключение ДжоДжо", "artist": "", "album": "", "playing": True,
       "time": 312, "length": 1422, "src": "firefox"}
 vd.VIDEO_LINKS.cache[(tr["title"], "")] = {"url": URL, "src": "вкладка Firefox", "page": "x"}
+SHIKI = {"label": "📋 На Shikimori", "url": "https://shikimori.io/animes/14719"}
+WATCH = {"label": "▶ Смотреть", "url": URL}
 act = vd.build_video_activity(tr, {})
 check("карточка: Смотрит YummyAnime", act["name"], "YummyAnime")
 check("карточка: серия и название", act["state"], "5 серия · Dio the Invader")
-one = vd.build_activity(tr, {"lyrics": "off", "ytmusic": False, "covers": False})
+check("карточка: без Shikimori — одна кнопка", act["buttons"], [WATCH])
+vd.ANIME_EPISODES.about[SLUG] = ({"mal": 14719, "shiki": 14719, "total": 26}, time.monotonic())
+act = vd.build_video_activity(tr, {})
+check("карточка: «Смотреть» и «На Shikimori»", act["buttons"], [WATCH, SHIKI])
+check("подписи кнопок влезают (32 символа)", all(len(b["label"]) <= 32 for b in act["buttons"]), True)
+cfg1 = {"lyrics": "off", "ytmusic": False, "covers": False, "buttons": ["youtube", "yandex"]}
+one = vd.build_activity(tr, cfg1)
 check("одна карточка: тоже серия", one["state"], "5 серия · Dio the Invader")
 check("одна карточка: ссылка ищется по настоящему каналу", vd.VIDEO_LINKS.get(tr)["url"], URL)
+check("одна карточка: аниме — «Смотреть» и Shikimori, а не Яндекс Музыка", one["buttons"], [WATCH, SHIKI])
+check("одна карточка: кнопки выключены — их и нет",
+      "buttons" in vd.build_activity(tr, dict(cfg1, buttons=[])), False)
+song = dict(tr, app="AIMP", artist="Lyn", title="Last Surprise", src="system")
+check("песня: кнопки как в настройках",
+      [b["label"] for b in vd.build_activity(song, cfg1)["buttons"]], ["▶ Найти на YouTube", "Слушать в Яндекс Музыке"])
 vd.ANIME_EPISODES.now[SLUG] = (None, time.monotonic())
 check("серия неизвестна — имя сайта", vd.build_video_activity(tr, {})["state"], "YummyAnime")
 
 # ── живое API YummyAnime — для сведения ──
 try:
-    live = vd.AnimeEpisodes()._anime(4700, 460408)
-    print("   API YummyAnime: серий", len(live[0]), "· MAL", live[1], "· видео 460408 →", live[0].get(460408))
+    live = vd.AnimeEpisodes()
+    about, nums = live._about("neveroyatnye-priklyucheniya-dzhodzho-1"), live._numbers(4700, 460408)
+    print("   API YummyAnime:", about, "· видео", len(nums), "· 460408 →", nums.get(460408))
 except OSError as e:
     print("   API YummyAnime недоступен:", e)
 

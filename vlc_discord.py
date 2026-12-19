@@ -1303,6 +1303,8 @@ def build_activity(track, cfg, lyric=None):
         if bid in BUTTONS and bid != "none" and len(btns) < 2:
             _, label, url = BUTTONS[bid]
             btns.append({"label": label[:32], "url": url.format(q=query)[:512]})
+    if btns and is_video(track) and ANIME_EPISODES.link((vinfo or {}).get("url")):
+        btns = watch_buttons(vinfo)            # аниме — не песня: не «Найти в Яндекс Музыке»
     if btns:
         act["buttons"] = btns
     if is_video(track):
@@ -2431,34 +2433,53 @@ def yummy_last_watch(records, slug, now=None, fresh=20 * 60):
         return None
 
 
-def episode_text(number, title=""):
+def episode_text(number, title="", total=0):
+    """«5 серия из 26 · Dio the Invader». Всего серий — если известно (у «Ван-Пис» его нет)."""
     n = str(number or "").strip()
-    ep = f"{n} серия" if re.fullmatch(r"\d+(\.\d+)?", n) else n
+    ep = n
+    if re.fullmatch(r"\d+(\.\d+)?", n):
+        ep = f"{n} серия"
+        if total > 1 and n.isdigit() and int(n) <= total:
+            ep += f" из {total}"
     return " · ".join(x for x in (ep, (title or "").strip()) if x)
 
 
+SHIKIMORI = "https://shikimori.io"
+
+
 class AnimeEpisodes:
-    """«5 серия · Dio the Invader» для вкладки YummyAnime. Читает в фоне, отдаёт из кэша."""
+    """«5 серия из 26 · Dio the Invader» и ссылка на Shikimori для вкладки YummyAnime.
+    Читает в фоне, отдаёт из кэша."""
     REFRESH = 8                     # секунд между чтениями базы Firefox
 
     def __init__(self):
         self.lock = threading.Lock()
         self.now = {}               # слаг -> (текст или None, когда проверяли)
         self.busy = set()
-        self.videos = {}            # id аниме -> ({id видео: номер}, id MyAnimeList, когда читали)
+        self.about = {}             # слаг -> ({id MAL, id Shikimori, всего серий}, когда читали)
+        self.videos = {}            # id аниме -> ({id видео: номер}, когда читали)
         self.titles = {}            # (id MAL, номер) -> (название или "", когда спросить снова / None)
         self.status = ""
 
-    def get(self, url):
+    def _cached(self, url):
+        """(текст серии, сведения о тайтле) из кэша; устарело — перечитать в фоне."""
         slug = yummy_slug(url)
         if not slug:
-            return None
+            return None, None
         with self.lock:
             text, at = self.now.get(slug, (None, 0.0))
             if time.monotonic() - at >= self.REFRESH and slug not in self.busy:
                 self.busy.add(slug)
                 threading.Thread(target=self._refresh, args=(slug,), daemon=True).start()
-        return text
+        return text, self.about.get(slug, (None,))[0]
+
+    def get(self, url):
+        return self._cached(url)[0]
+
+    def link(self, url):
+        """Страница аниме на Shikimori или "" (пока не узнали или тайтла там нет)."""
+        shiki = (self._cached(url)[1] or {}).get("shiki")
+        return f"{SHIKIMORI}/animes/{shiki}" if shiki else ""
 
     def note(self, url):
         """Для строки состояния в окне: нашлась ли серия и почему нет."""
@@ -2473,17 +2494,35 @@ class AnimeEpisodes:
             return "ищу серию…"
         return f"серия: {self.status}" if self.status else "серия: нет в истории YummyAnime в Firefox"
 
-    def _anime(self, anime_id, video_id):
-        """({id видео: номер серии}, id MyAnimeList). Список серий перечитываем, если в нём
-        нет этого видео (у онгоинга вышла новая серия), но не чаще раза в 5 минут."""
+    def _about(self, slug):
+        """{mal, shiki, total}: id на MyAnimeList и Shikimori, всего серий (0 — неизвестно).
+        Узнаём по адресу страницы (или по id) — кнопка Shikimori есть, даже если серия не нашлась.
+        Раз в час перечитываем: у онгоинга число серий иногда появляется позже."""
+        hit = self.about.get(slug)
+        if hit is None or time.monotonic() - hit[1] > 3600:
+            try:
+                info = _get_json(f"{YANI_API}/anime/{urllib.parse.quote(slug)}").get("response") or {}
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise
+                info = {}                                # такого адреса API не знает
+            ids = info.get("remote_ids") or {}
+            mal = int(ids.get("myanimelist_id") or 0)
+            hit = ({"mal": mal, "shiki": int(ids.get("shikimori_id") or 0) or mal,
+                    "total": int((info.get("episodes") or {}).get("count") or 0)}, time.monotonic())
+            self.about[slug] = hit
+        return hit[0]
+
+    def _numbers(self, anime_id, video_id):
+        """{id видео: номер серии}. Перечитываем, если в списке нет этого видео
+        (у онгоинга вышла новая серия), но не чаще раза в 5 минут."""
         hit = self.videos.get(anime_id)
-        if hit is None or (video_id not in hit[0] and time.monotonic() - hit[2] > 300):
+        if hit is None or (video_id not in hit[0] and time.monotonic() - hit[1] > 300):
             vids = _get_json(f"{YANI_API}/anime/{anime_id}/videos").get("response") or []
-            info = _get_json(f"{YANI_API}/anime/{anime_id}").get("response") or {}
             hit = ({int(v["video_id"]): str(v.get("number") or "") for v in vids if v.get("video_id")},
-                   int((info.get("remote_ids") or {}).get("myanimelist_id") or 0), time.monotonic())
+                   time.monotonic())
             self.videos[anime_id] = hit
-        return hit[0], hit[1]
+        return hit[0]
 
     def _title(self, mal, number):
         """Название серии из MyAnimeList или "". Нет связи — пробуем снова через 5 минут."""
@@ -2503,13 +2542,16 @@ class AnimeEpisodes:
     def _refresh(self, slug):
         text = None
         try:
+            about = self._about(slug)
             hit = yummy_last_watch(firefox_idb("https+++*yumm*", "YummyDB", "animes"), slug)
             if hit:
                 anime_id, video_id = hit
-                numbers, mal = self._anime(anime_id, video_id)
-                number = numbers.get(video_id, "")
-                title = self._title(mal, number) if mal and re.fullmatch(r"\d+", number) else ""
-                text = episode_text(number, title) or None
+                if not about["mal"]:                     # по адресу не узнали — по id из истории
+                    about = self._about(str(anime_id))
+                number = self._numbers(anime_id, video_id).get(video_id, "")
+                mal = about["mal"]
+                title = self._title(mal, number) if mal and number.isdigit() else ""
+                text = episode_text(number, title, about["total"]) or None
             self.status = ""
         except Exception as e:                           # нет связи с API — оставим прошлую серию
             self.status = f"{type(e).__name__}: {e}"[:60]
@@ -2529,6 +2571,18 @@ def video_channel(track, info):
         return track.get("artist") or ""
     return (ANIME_EPISODES.get(info["url"]) or clean_video_title(info.get("page") or "")["episode"]
             or site_name(info["url"]))
+
+
+def watch_buttons(info):
+    """«▶ Смотреть» и, у аниме с YummyAnime, «На Shikimori»."""
+    url = (info or {}).get("url")
+    if not url:
+        return []
+    btns = [{"label": "▶ Смотреть", "url": url[:512]}]
+    shiki = ANIME_EPISODES.link(url)
+    if shiki:
+        btns.append({"label": "📋 На Shikimori", "url": shiki})
+    return btns
 
 
 def as_watching(act, info, track=None):
@@ -2578,7 +2632,7 @@ def build_video_activity(track, cfg, thumb=None):
         act["timestamps"] = {"start": (int(time.time()) - track["time"]) * 1000}
     q = urllib.parse.quote(f"{channel} {title}".strip())
     if info and info.get("url"):
-        act["buttons"] = [{"label": "▶ Смотреть", "url": info["url"][:512]}]
+        act["buttons"] = watch_buttons(info)
     elif track.get("pirate"):                 # фильм/серия: найти его на Кинопоиске, а не на YouTube
         kq = urllib.parse.quote(re.sub(r"\s*\((19|20)\d\d\)", "", title).strip())
         act["buttons"] = [{"label": "🎬 На Кинопоиске", "url": f"https://www.kinopoisk.ru/index.php?kp_query={kq}"}]
@@ -3261,7 +3315,8 @@ class Worker(threading.Thread):
         key = (track["src"], track["title"], track["artist"], track["playing"], track["plays"], file_cover,
                bool(file_cover) and image_ok(file_cover), self.cfg.get("cover_rev", 0),
                (bool(VIDEO_LINKS.get(track)), TITLE_POSTERS.get(track),
-                video_channel(track, VIDEO_LINKS.get(track))) if is_video(track) else
+                video_channel(track, VIDEO_LINKS.get(track)),
+                ANIME_EPISODES.link((VIDEO_LINKS.get(track) or {}).get("url"))) if is_video(track) else
                bool(YT_MUSIC.get(track)) if self.cfg.get("ytmusic", True) else None)
         start = int(time.time()) - track["time"]
         seeked = (track["length"] > 0 and self.last_start is not None
@@ -3403,7 +3458,8 @@ class Worker(threading.Thread):
             start = int(time.time()) - track["time"]
             vinfo = VIDEO_LINKS.get(track)
             key = (track["src"], track["title"], track["artist"], track["playing"], thumb, bool(vinfo),
-                   TITLE_POSTERS.get(track), video_channel(track, vinfo))     # серия сменилась — обновить
+                   TITLE_POSTERS.get(track), video_channel(track, vinfo),     # серия сменилась — обновить
+                   ANIME_EPISODES.link((vinfo or {}).get("url")))
             seeked = track["length"] > 0 and self.v_start is not None and abs(start - self.v_start) > 3
             if key != self.v_key or seeked:
                 act = build_video_activity(track, self.cfg, thumb)
