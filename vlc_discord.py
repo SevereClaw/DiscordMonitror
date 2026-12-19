@@ -28,6 +28,7 @@ import urllib.request
 import uuid
 import webbrowser
 from tkinter import messagebox
+from tkinter import font as tkfont
 
 import updater
 
@@ -3174,6 +3175,13 @@ def resource(name):
     return os.path.join(base, name)
 
 
+def rounded_rect(cv, x0, y0, x1, y1, r, **kw):
+    """Скруглённый прямоугольник на холсте (сглаженный многоугольник)."""
+    pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1, x0 + r, y1,
+           x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
+    return cv.create_polygon(pts, smooth=True, **kw)
+
+
 def draw_butterfly(cv, cx, cy, s=1.0, fill=None, outline=None):
     fill, outline = fill or C["blue"], outline or C["glow"]
     def P(pts):
@@ -3898,6 +3906,7 @@ class App(tk.Tk):
         style_titlebar(self)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
+        self.build_titlebar()             # своя полоса заголовка вместо стандартной Windows
         self.build_scroll()
         self.build_header()
         self.build_now_playing()
@@ -3931,6 +3940,176 @@ class App(tk.Tk):
             self.after(2500, lambda: self.tray.notify(f"Обновлено до сборки {self.build}."))
         if self.autostart_note:
             self.after(3000, lambda: self.status_lbl.config(text=self.autostart_note))
+
+    # ── своя полоса заголовка ──
+    # Стандартную полосу Windows убираем (стиль окна без WS_CAPTION), а рамку оставляем родной:
+    # растягивание за края, прилипание к краям экрана, панель задач и Alt+Tab работают как обычно.
+    TB_H = 36
+    TB_BTN = 46
+
+    def build_titlebar(self):
+        cv = tk.Canvas(self, height=self.TB_H, bg=CAPTION, highlightthickness=0)
+        cv.pack(side="top", fill="x")
+        self.tbar, self.tb_hover, self.tb_down, self.tb_active = cv, None, None, True
+        self.tb_restore, self.tb_drag_from = None, None
+        cv.bind("<Configure>", lambda e: self.draw_titlebar())
+        cv.bind("<Motion>", lambda e: self.tb_set_hover(self.tb_hit(e.x)))
+        cv.bind("<Leave>", lambda e: self.tb_set_hover(None))
+        cv.bind("<ButtonPress-1>", self.tb_press)
+        cv.bind("<B1-Motion>", self.tb_motion)
+        cv.bind("<ButtonRelease-1>", self.tb_release)
+        cv.bind("<Double-Button-1>", lambda e: self.tb_hit(e.x) is None and self.tb_toggle_max())
+        self.bind("<FocusIn>", lambda e: self.after(20, self.tb_focus), add="+")
+        self.bind("<FocusOut>", lambda e: self.after(20, self.tb_focus), add="+")
+        self.bind("<Map>", self.tb_frameless, add="+")
+        self.after(50, self.tb_frameless)
+
+    def tb_buttons(self):
+        w = self.tbar.winfo_width()
+        return [("close", w - self.TB_BTN, w), ("max", w - 2 * self.TB_BTN, w - self.TB_BTN),
+                ("min", w - 3 * self.TB_BTN, w - 2 * self.TB_BTN)]
+
+    def tb_hit(self, x):
+        return next((name for name, a, b in self.tb_buttons() if a <= x < b), None)
+
+    def tb_set_hover(self, name):
+        if name != self.tb_hover:
+            self.tb_hover = name
+            self.draw_titlebar()
+
+    def tb_focus(self):
+        try:
+            on = self.focus_get() is not None
+        except Exception:                  # фокус в окне, которое уже закрыли
+            on = True
+        if on != self.tb_active:
+            self.tb_active = on
+            self.draw_titlebar()
+
+    def draw_titlebar(self):
+        cv = self.tbar
+        cv.delete("all")
+        w, h = cv.winfo_width(), self.TB_H
+        if w < 10:
+            return
+        fg = C["cream"] if self.tb_active else C["muted"]
+        cv.create_rectangle(0, 0, w, h, fill=CAPTION, outline="")
+        # продолжение шапки: та же «луна» и штриховка, чтобы полоса и шапка были одним целым
+        for r, col in ((70, "#0d1734"), (52, "#0f1b3e"), (36, "#122047")):
+            cv.create_oval(w - 110 - r, h - 6 - r, w - 110 + r, h - 6 + r, fill=col, outline="")
+        for x in range(-60, w, 34):
+            cv.create_line(x + 46, h, x + 46 + 46 * h / 80, 0, fill="#0d1734")
+        if self.tb_active:                 # тонкий голубой отблеск сверху — окно активно
+            a, b = _hex(C["blue"]), _hex(CAPTION)
+            for i in range(24):
+                t = i / 24
+                col = "#%02x%02x%02x" % tuple(int(x + (y - x) * t) for x, y in zip(a, b))
+                cv.create_line(w * i / 24 * 0.6, 0, w * (i + 1) / 24 * 0.6 + 1, 0, fill=col)
+        draw_butterfly(cv, 22, h // 2 + 1, 0.42,
+                       fill=C["blue"] if self.tb_active else C["line"],
+                       outline=C["glow"] if self.tb_active else C["muted"])
+        cv.create_text(40, h // 2, text="Music → Discord", anchor="w", fill=fg, font=(SANS, 9, "bold"))
+        if self.build:
+            x0 = 40 + tkfont.Font(family=SANS, size=9, weight="bold").measure("Music → Discord") + 10
+            label = f"сборка {self.build}"
+            tw = tkfont.Font(family=SANS, size=8).measure(label)
+            rounded_rect(cv, x0, h // 2 - 9, x0 + tw + 16, h // 2 + 9, 9, fill=C["panel2"], outline=C["line"])
+            cv.create_text(x0 + 8 + tw / 2, h // 2, text=label, fill=C["muted"], font=(SANS, 8))
+        zoomed = bool(self.tb_restore) or self.state() == "zoomed"
+        for name, a, b in self.tb_buttons():
+            hot = self.tb_hover == name
+            if hot:
+                bg = "#c42b45" if name == "close" else C["hover"]
+                if self.tb_down == name:
+                    bg = "#9e2238" if name == "close" else C["line"]
+                cv.create_rectangle(a, 0, b, h, fill=bg, outline="")
+            col = "#ffffff" if hot and name == "close" else fg
+            cx, cy = (a + b) // 2, h // 2
+            if name == "min":
+                cv.create_line(cx - 5, cy, cx + 6, cy, fill=col)
+            elif name == "max" and not zoomed:
+                cv.create_rectangle(cx - 5, cy - 5, cx + 5, cy + 5, outline=col)
+            elif name == "max":
+                cv.create_rectangle(cx - 5, cy - 3, cx + 3, cy + 5, outline=col)
+                cv.create_line(cx - 3, cy - 3, cx - 3, cy - 5, cx + 5, cy - 5, cx + 5, cy + 3, cx + 3, cy + 3,
+                               fill=col)
+            else:
+                cv.create_line(cx - 5, cy - 5, cx + 6, cy + 6, fill=col)
+                cv.create_line(cx + 5, cy - 5, cx - 6, cy + 6, fill=col)
+
+    def tb_hwnd(self):
+        return ctypes.windll.user32.GetParent(self.winfo_id()) or self.winfo_id()
+
+    def tb_press(self, e):
+        btn = self.tb_hit(e.x)
+        if btn:
+            self.tb_down = btn
+            self.draw_titlebar()
+            return
+        if os.name == "nt" and not self.tb_restore:
+            try:                           # перетаскивание силами Windows: с прилипанием к краям экрана
+                u = ctypes.windll.user32
+                u.ReleaseCapture()
+                u.SendMessageW(self.tb_hwnd(), 0xA1, 2, 0)         # WM_NCLBUTTONDOWN, HTCAPTION
+                return
+            except Exception:
+                pass
+        self.tb_drag_from = (e.x_root - self.winfo_x(), e.y_root - self.winfo_y())
+
+    def tb_motion(self, e):
+        if self.tb_down:
+            self.tb_set_hover(self.tb_hit(e.x) if 0 <= e.y < self.TB_H else None)
+        elif self.tb_drag_from and not self.tb_restore:
+            dx, dy = self.tb_drag_from
+            self.geometry(f"+{e.x_root - dx}+{e.y_root - dy}")
+
+    def tb_release(self, e):
+        btn, self.tb_down, self.tb_drag_from = self.tb_down, None, None
+        if btn and btn == self.tb_hit(e.x) and 0 <= e.y < self.TB_H:
+            if btn == "close":
+                self.on_close()
+            elif btn == "min":
+                self.iconify()
+            else:
+                self.tb_toggle_max()
+        self.draw_titlebar()
+
+    def tb_toggle_max(self):
+        """Развернуть на рабочую область экрана (без панели задач) и обратно."""
+        if self.state() == "zoomed":
+            self.state("normal")
+        elif self.tb_restore:
+            self.geometry(self.tb_restore)
+            self.tb_restore = None
+        else:
+            self.tb_restore = self.geometry()
+            x, y, w, h = 0, 0, self.winfo_screenwidth(), self.winfo_screenheight()
+            bx = by = 0
+            if os.name == "nt":
+                try:
+                    r = ctypes.wintypes.RECT()
+                    ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0)  # SPI_GETWORKAREA
+                    x, y, w, h = r.left, r.top, r.right - r.left, r.bottom - r.top
+                    bx, by = self.winfo_rootx() - self.winfo_x(), self.winfo_rooty() - self.winfo_y()
+                except Exception:
+                    pass
+            self.geometry(f"{w}x{h}+{x - bx}+{y - by}")   # невидимые края рамки — за экраном
+        self.after(50, self.draw_titlebar)
+
+    def tb_frameless(self, ev=None):
+        """Убрать стандартную полосу заголовка Windows, оставив рамку (растягивание, тень, Aero Snap)."""
+        if os.name != "nt" or (ev is not None and ev.widget is not self):
+            return
+        try:
+            u = ctypes.windll.user32
+            hwnd = self.tb_hwnd()
+            st = u.GetWindowLongW(hwnd, -16) & 0xFFFFFFFF                     # GWL_STYLE
+            new = (st & ~0x00C00000) | 0x00040000 | 0x00020000 | 0x00010000 | 0x00080000
+            if new != st:              # −WS_CAPTION, +WS_THICKFRAME, MINIMIZEBOX, MAXIMIZEBOX, SYSMENU
+                u.SetWindowLongW(hwnd, -16, ctypes.c_long(new - (1 << 32) if new & 0x80000000 else new))
+                u.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0027)   # FRAMECHANGED | NOMOVE | NOSIZE | NOZORDER
+        except Exception:
+            pass
 
     # ── прокрутка всего окна ──
     MIN_H = 380
@@ -4068,8 +4247,6 @@ class App(tk.Tk):
         cv.create_text(84, 30, text="Music → Discord", anchor="w", fill=C["cream"], font=(SERIF, 17))
         cv.create_text(85, 54, text="the music you hear tonight, shown to everyone",
                        anchor="w", fill=C["muted"], font=(SANS, 9))
-        if self.build:
-            cv.create_text(w - 18, 54, text=f"сборка {self.build}", anchor="e", fill=C["muted"], font=(SANS, 8))
         a, b = _hex(C["blue"]), _hex(C["bg"])
         steps = 40
         for i in range(steps):                          # светящаяся линия снизу, гаснет вправо
@@ -5468,7 +5645,8 @@ class App(tk.Tk):
 
     def remember_size(self):
         try:
-            if self.state() == "normal" and self.winfo_height() != self.cfg.get("window_h"):
+            if (self.state() == "normal" and not getattr(self, "tb_restore", None)
+                    and self.winfo_height() != self.cfg.get("window_h")):
                 self.cfg["window_h"] = self.winfo_height()
                 save_cfg(self.cfg)
         except Exception:
