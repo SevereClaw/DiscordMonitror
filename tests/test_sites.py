@@ -118,8 +118,24 @@ check("карточка: Смотрит HDrezka", a["name"], "HDrezka")
 check("карточка: название", a["details"], "Ведьмак")
 check("карточка: серия", a["state"], "3 сезон · 2 серия")
 check("карточка: нет превью — постер", a["assets"].get("large_image"), "https://example.com/witcher.jpg")
-check("карточка: превью главнее постера", vd.build_video_activity(pt, {}, thumb="https://example.com/frame.jpg")
-      ["assets"]["large_image"], "https://example.com/frame.jpg")
+check("карточка: постер главнее картинки сайта", vd.build_video_activity(pt, {}, thumb="https://example.com/ad.jpg")
+      ["assets"]["large_image"], "https://example.com/witcher.jpg")
+# как на скриншоте: название от сайта уже чистое, сайт узнали по вкладке Firefox
+ff = {"app": "Firefox", "title": "Невероятное приключение ДжоДжо", "artist": "", "album": "", "playing": False,
+      "time": 47, "length": 0, "src": "firefox"}
+vd.VIDEO_LINKS.cache[(ff["title"], "")] = {"url": "https://old.yummyani.me/catalog/item/jojo", "src": "вкладка Firefox"}
+vd.TITLE_POSTERS.cache[(ff["title"], "YummyAnime")] = "https://shikimori.io/system/animes/original/14719.jpg"
+fa = vd.build_video_activity(ff, {}, thumb="https://example.com/ad.jpg")
+check("Firefox + YummyAnime: Смотрит YummyAnime", fa["name"], "YummyAnime")
+check("Firefox + YummyAnime: постер, а не картинка сайта", fa["assets"]["large_image"],
+      "https://shikimori.io/system/animes/original/14719.jpg")
+yt = {"app": "Firefox", "title": "Какой-то ролик", "artist": "Канал", "album": "", "playing": True,
+      "time": 1, "length": 0, "src": "firefox"}
+vd.VIDEO_LINKS.cache[("Какой-то ролик", "Канал")] = {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                                                    "thumb": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hq720.jpg"}
+check("YouTube: постер не ищем", vd.TITLE_POSTERS.wanted(yt), False)
+check("YouTube: превью ролика", vd.build_video_activity(yt, {})["assets"]["large_image"],
+      "https://i.ytimg.com/vi/dQw4w9WgXcQ/hq720.jpg")
 check("карточка: Кинопоиск, а не YouTube", a["buttons"][0]["label"], "🎬 На Кинопоиске")
 
 print("ИТОГ:", "ошибок нет" if not fails else f"ошибки: {fails}")

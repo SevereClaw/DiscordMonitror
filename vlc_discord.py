@@ -1167,8 +1167,8 @@ def build_activity(track, cfg, lyric=None):
     mine, scope = custom_cover(cfg, track)
     if not mine and vinfo and vinfo.get("thumb"):  # ролик в браузере — превью с YouTube
         mine, scope = vinfo["thumb"], "превью YouTube"
-    if not mine and track.get("pirate") and not (cfg.get("file_covers", True) and track.get("cover_file")):
-        poster = TITLE_POSTERS.get(track)          # фильм/серия без превью — постер тайтла
+    if not mine:
+        poster = TITLE_POSTERS.get(track)          # фильм/серия/аниме — постер тайтла главнее картинки сайта
         if poster:
             mine, scope = poster, "постер"
     if mine:                                       # своя картинка — всегда главнее
@@ -1970,6 +1970,8 @@ def pirate_fix(title, artist, titles=None):
 ANIME_SITES = {"AnimeGO", "Jut.su", "AniLibria", "AniLiberty", "YummyAnime", "AnimeVost", "AnimeJoy", "AniDub",
                "SovetRomantica", "Animedia", "Anime-Bit", "AnimeStars", "AniBoom", "Kodik", "Shikimori",
                "Crunchyroll", "AniLib", "AnimeBest", "Anixart", "AniLife"}
+FILM_SITES = {"HDrezka", "LordFilm", "Kinogo", "Zetflix", "Filmix", "Seasonvar", "LostFilm", "Baskino", "KinoKrad",
+              "Kinovod", "HDKinoteatr", "KinoProfi", "Кинопоиск", "Иви", "Okko", "Wink", "START", "Netflix"}
 SHIKI = "https://shikimori.io"            # бывший shikimori.one (оттуда теперь перенаправляет)
 _YEAR = re.compile(r"\((19|20)\d\d\)")
 
@@ -2062,11 +2064,24 @@ class TitlePosters:
         self.busy = set()
         self.lock = threading.Lock()
 
+    @staticmethod
+    def site_of(track):
+        """Сайт ролика: из заголовка страницы, иначе по найденной ссылке (вкладка Firefox)."""
+        if track.get("site"):
+            return track["site"]
+        with VIDEO_LINKS.lock:
+            hit = VIDEO_LINKS.cache.get((track.get("title") or "", track.get("artist") or "")) or {}
+        return site_name(hit["url"]) if hit.get("url") else ""
+
+    def wanted(self, track):
+        """Фильм/серия/аниме: заголовок был пиратским или ссылка ведёт на сайт с аниме и кино."""
+        return bool(track.get("pirate")) or (is_video(track) and self.site_of(track) in ANIME_SITES | FILM_SITES)
+
     def get(self, track):
         title = (track.get("title") or "").strip()
-        if not title or not track.get("pirate"):
+        if not title or not self.wanted(track):
             return None
-        key = (title, track.get("site") or "")
+        key = (title, self.site_of(track))
         with self.lock:
             if key in self.cache:
                 return self.cache[key]
@@ -2127,7 +2142,8 @@ def build_video_activity(track, cfg, thumb=None):
         "instance": False,
     }
     info = VIDEO_LINKS.get(track)
-    img = ((info or {}).get("thumb") or thumb or TITLE_POSTERS.get(track)       # нет превью — постер тайтла
+    # превью с YouTube → постер тайтла → картинка, которую дал сам сайт (часто кадр или реклама)
+    img = ((info or {}).get("thumb") or TITLE_POSTERS.get(track) or thumb
            or (cfg.get("video_image") or "").strip())
     if img:
         act["assets"]["large_image"] = img
