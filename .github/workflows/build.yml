@@ -68,6 +68,10 @@ jobs:
         env:
           PYTHONIOENCODING: utf-8
         run: python tests/test_covers.py
+      - name: Anime episode on YummyAnime (Firefox IndexedDB, real Firefox values)
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tests/test_episodes.py
       - name: Window scrolling (small window, every tab)
         env:
           PYTHONIOENCODING: utf-8

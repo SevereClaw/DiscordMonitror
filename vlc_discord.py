@@ -1207,7 +1207,11 @@ def app_icon_key(track, cfg, link=None):
 def build_activity(track, cfg, lyric=None):
     track = dict(track, lyrics=lyric or "")
     details = render_tpl(cfg.get("fmt_details", "{title}"), track) or track["title"]
-    state = render_tpl(cfg.get("fmt_state", "{artist}"), track) or track["artist"] or track.get("app") or "VLC"
+    # ролик без канала (аниме, кино): во второй строке — серия или сайт, а не «Firefox».
+    # Сам трек не трогаем: по паре «название + канал» ищутся ссылка и постер.
+    shown = dict(track, artist=video_channel(track, VIDEO_LINKS.get(track))) if (
+        is_video(track) and not track.get("artist")) else track
+    state = render_tpl(cfg.get("fmt_state", "{artist}"), shown) or shown["artist"] or track.get("app") or "VLC"
     if lyric is not None and cfg.get("lyrics", "off") != "off":
         line = "♪ " + lyric if lyric else "♪ ♪ ♪"
         if cfg["lyrics"] == "details":
@@ -2209,6 +2213,324 @@ class TitlePosters:
 TITLE_POSTERS = TitlePosters()
 
 
+# ── какая серия идёт на YummyAnime ──
+# Плеер сайта сообщает Windows только название аниме, а адрес и заголовок вкладки при смене серии
+# не меняются. Зато сайт сам ведёт историю просмотра в базе браузера (IndexedDB «YummyDB»,
+# таблица animes: {id, url, watched_ep: {id_видео: {time, date}}}) и обновляет её прямо во время
+# просмотра. Читаем её из профиля Firefox: свежая запись — текущая серия; номер серии — из API
+# сайта, название серии — из MyAnimeList (Jikan), по-английски: русских названий серий в открытом доступе нет.
+YANI_API = "https://api.yani.tv"
+JIKAN_API = "https://api.jikan.moe/v4"
+
+
+def snappy_raw(data):
+    """Распаковка snappy (простой формат, без кадров) — так Firefox сжимает значения IndexedDB."""
+    n = shift = pos = 0
+    while True:
+        b = data[pos]
+        pos += 1
+        n |= (b & 0x7F) << shift
+        shift += 7
+        if b < 0x80:
+            break
+    out = bytearray()
+    while pos < len(data):
+        tag = data[pos]
+        pos += 1
+        kind, ln = tag & 3, tag >> 2
+        if kind == 0:                                   # литерал
+            if ln >= 60:
+                extra = ln - 59
+                ln = int.from_bytes(data[pos:pos + extra], "little")
+                pos += extra
+            ln += 1
+            out += data[pos:pos + ln]
+            pos += ln
+            continue
+        if kind == 1:                                   # копия, смещение 11 бит
+            ln, off = (ln & 7) + 4, ((tag >> 5) << 8) | data[pos]
+            pos += 1
+        else:                                           # копия, смещение 2 или 4 байта
+            width = 2 if kind == 2 else 4
+            ln, off = ln + 1, int.from_bytes(data[pos:pos + width], "little")
+            pos += width
+        if not 0 < off <= len(out):
+            raise ValueError("snappy: плохое смещение")
+        for _ in range(ln):                             # копия может перекрывать саму себя
+            out.append(out[-off])
+    if len(out) != n:
+        raise ValueError("snappy: не та длина")
+    return bytes(out)
+
+
+class _StructuredClone:
+    """Значение JavaScript из формата structured clone (SpiderMonkey) — то, что лежит в IndexedDB
+    Firefox. Понимает обычные данные: числа, строки, объекты, массивы, Map, Set, даты."""
+    FLOAT_MAX, HEADER = 0xFFF00000, 0xFFF10000
+    NULL, UNDEFINED, BOOLEAN, INT32, STRING, DATE, REGEXP = (0xFFFF0000 + i for i in range(7))
+    ARRAY, OBJECT = 0xFFFF0007, 0xFFFF0008
+    BIGINT, BIGINT_OBJECT = 0xFFFF001D, 0xFFFF001E
+    BOOLEAN_OBJECT, STRING_OBJECT, NUMBER_OBJECT, BACK_REFERENCE = 0xFFFF000A, 0xFFFF000B, 0xFFFF000C, 0xFFFF000D
+    MAP, SET, END_OF_KEYS = 0xFFFF0011, 0xFFFF0012, 0xFFFF0013
+
+    def __init__(self, buf):
+        self.buf, self.pos, self.objs = buf, 0, []
+
+    def pair(self, peek=False):
+        if self.pos + 8 > len(self.buf):
+            raise ValueError("structured clone: данные кончились")
+        lo, hi = struct.unpack_from("<II", self.buf, self.pos)
+        if not peek:
+            self.pos += 8
+        return hi, lo
+
+    def double(self):
+        v = struct.unpack_from("<d", self.buf, self.pos)[0]
+        self.pos += 8
+        return v
+
+    def string(self, data):
+        n, latin1 = data & 0x7FFFFFFF, data & 0x80000000
+        size = n if latin1 else 2 * n
+        raw = self.buf[self.pos:self.pos + size]
+        self.pos += (size + 7) // 8 * 8                 # выравнивание на 8 байт
+        return raw.decode("latin-1") if latin1 else raw.decode("utf-16-le")
+
+    def entries(self):
+        """Пары ключ/значение до END_OF_KEYS (объект, массив, Map)."""
+        while self.pair(peek=True)[0] != self.END_OF_KEYS:
+            yield self.read(), self.read()
+        self.pos += 8
+
+    def read(self):
+        tag, data = self.pair()
+        if tag < self.FLOAT_MAX:                         # число: сами 8 байт — это double
+            self.pos -= 8
+            return self.double()
+        if tag in (self.NULL, self.UNDEFINED):
+            return None
+        if tag == self.BOOLEAN:
+            return bool(data)
+        if tag == self.INT32:
+            return data - (1 << 32) if data & 0x80000000 else data
+        if tag == self.STRING:
+            return self.string(data)
+        if tag == self.BACK_REFERENCE:
+            return self.objs[data]
+        if tag == self.DATE:
+            v = self.double()
+            self.objs.append(v)
+            return v
+        if tag == self.REGEXP:                           # флаги в data, дальше строка-шаблон
+            tag2, data2 = self.pair()
+            v = self.string(data2)
+            self.objs.append(v)
+            return v
+        if tag in (self.BIGINT, self.BIGINT_OBJECT):     # длина в 64-битных «цифрах», старший бит — знак
+            n = data & 0x7FFFFFFF
+            v = int.from_bytes(self.buf[self.pos:self.pos + 8 * n], "little")
+            self.pos += 8 * n
+            v = -v if data & 0x80000000 else v
+            if tag == self.BIGINT_OBJECT:
+                self.objs.append(v)
+            return v
+        if tag == self.BOOLEAN_OBJECT:
+            self.objs.append(bool(data))
+            return bool(data)
+        if tag == self.NUMBER_OBJECT:
+            v = self.double()
+            self.objs.append(v)
+            return v
+        if tag == self.STRING_OBJECT:
+            v = self.string(data)
+            self.objs.append(v)
+            return v
+        if tag in (self.OBJECT, self.ARRAY, self.MAP):
+            obj = {}
+            self.objs.append(obj)
+            for k, v in self.entries():
+                obj[k] = v
+            return obj
+        if tag == self.SET:
+            items = []
+            self.objs.append(items)
+            while self.pair(peek=True)[0] != self.END_OF_KEYS:
+                items.append(self.read())
+            self.pos += 8
+            return items
+        raise ValueError(f"structured clone: тип {tag:#x} не поддерживается")
+
+
+def structured_clone(buf):
+    sc = _StructuredClone(buf)
+    if sc.pair(peek=True)[0] == sc.HEADER:
+        sc.pos += 8
+    return sc.read()
+
+
+def firefox_idb(origin_glob, db_name, store):
+    """Все значения таблицы store из базы IndexedDB db_name сайтов origin_glob во всех профилях Firefox.
+    Базу копируем (Firefox держит её открытой и дописывает в журнал -wal) и читаем копию."""
+    import glob
+    import shutil
+    import tempfile
+    base = os.path.join(os.environ.get("APPDATA", ""), "Mozilla", "Firefox", "Profiles")
+    out = []
+    for path in glob.glob(os.path.join(glob.escape(base), "*", "storage", "default", origin_glob, "idb", "*.sqlite")):
+        tmp = tempfile.mkdtemp(prefix="md-idb-")
+        try:
+            for ext in ("", "-wal"):
+                if os.path.isfile(path + ext):
+                    shutil.copyfile(path + ext, os.path.join(tmp, "db.sqlite" + ext))
+            con = sqlite3.connect(os.path.join(tmp, "db.sqlite"))
+            try:
+                if not con.execute("SELECT 1 FROM database WHERE name = ?", (db_name,)).fetchone():
+                    continue
+                rows = con.execute("SELECT od.data FROM object_data od JOIN object_store os "
+                                   "ON os.id = od.object_store_id WHERE os.name = ?", (store,)).fetchall()
+            finally:
+                con.close()
+            for (data,) in rows:
+                if isinstance(data, bytes):              # число — значение в отдельном файле, нам не нужно
+                    try:
+                        out.append(structured_clone(snappy_raw(data)))
+                    except (ValueError, IndexError, struct.error, UnicodeDecodeError):
+                        continue
+        except (OSError, sqlite3.Error):
+            continue
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    return out
+
+
+def yummy_slug(url):
+    """«https://old.yummyani.me/catalog/item/neveroyatnye-…-1» → «neveroyatnye-…-1» (или "")."""
+    u = urllib.parse.urlsplit(url or "")
+    host = (u.hostname or "").lower()
+    m = re.match(r"/catalog/item/([\w-]+)", u.path or "")
+    return m.group(1) if m and ("yummyani" in host or "yummy-anime" in host) else ""
+
+
+def yummy_last_watch(records, slug, now=None, fresh=20 * 60):
+    """Из истории сайта: (id аниме, id видео) серии, которую смотрят сейчас, или None.
+    Сайт обновляет запись каждые несколько секунд просмотра; старая запись — не «сейчас»."""
+    now = time.time() if now is None else now
+    best = None
+    for r in records:
+        if not isinstance(r, dict) or r.get("url") != slug:
+            continue
+        for vid, w in (r.get("watched_ep") or {}).items():
+            date = (w or {}).get("date") if isinstance(w, dict) else None
+            if isinstance(date, (int, float)) and (best is None or date > best[0]):
+                best = (date, r.get("id"), vid)
+    if not best or now - best[0] > fresh:
+        return None
+    try:
+        return int(best[1]), int(best[2])
+    except (TypeError, ValueError):
+        return None
+
+
+def episode_text(number, title=""):
+    n = str(number or "").strip()
+    ep = f"{n} серия" if re.fullmatch(r"\d+(\.\d+)?", n) else n
+    return " · ".join(x for x in (ep, (title or "").strip()) if x)
+
+
+class AnimeEpisodes:
+    """«5 серия · Dio the Invader» для вкладки YummyAnime. Читает в фоне, отдаёт из кэша."""
+    REFRESH = 8                     # секунд между чтениями базы Firefox
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.now = {}               # слаг -> (текст или None, когда проверяли)
+        self.busy = set()
+        self.videos = {}            # id аниме -> ({id видео: номер}, id MyAnimeList, когда читали)
+        self.titles = {}            # (id MAL, номер) -> (название или "", когда спросить снова / None)
+        self.status = ""
+
+    def get(self, url):
+        slug = yummy_slug(url)
+        if not slug:
+            return None
+        with self.lock:
+            text, at = self.now.get(slug, (None, 0.0))
+            if time.monotonic() - at >= self.REFRESH and slug not in self.busy:
+                self.busy.add(slug)
+                threading.Thread(target=self._refresh, args=(slug,), daemon=True).start()
+        return text
+
+    def note(self, url):
+        """Для строки состояния в окне: нашлась ли серия и почему нет."""
+        slug = yummy_slug(url)
+        if not slug:
+            return ""
+        with self.lock:
+            text, at = self.now.get(slug, (None, 0.0))
+        if text:
+            return f"серия ✓ ({text[:40]})"
+        if not at:
+            return "ищу серию…"
+        return f"серия: {self.status}" if self.status else "серия: нет в истории YummyAnime в Firefox"
+
+    def _anime(self, anime_id, video_id):
+        """({id видео: номер серии}, id MyAnimeList). Список серий перечитываем, если в нём
+        нет этого видео (у онгоинга вышла новая серия), но не чаще раза в 5 минут."""
+        hit = self.videos.get(anime_id)
+        if hit is None or (video_id not in hit[0] and time.monotonic() - hit[2] > 300):
+            vids = _get_json(f"{YANI_API}/anime/{anime_id}/videos").get("response") or []
+            info = _get_json(f"{YANI_API}/anime/{anime_id}").get("response") or {}
+            hit = ({int(v["video_id"]): str(v.get("number") or "") for v in vids if v.get("video_id")},
+                   int((info.get("remote_ids") or {}).get("myanimelist_id") or 0), time.monotonic())
+            self.videos[anime_id] = hit
+        return hit[0], hit[1]
+
+    def _title(self, mal, number):
+        """Название серии из MyAnimeList или "". Нет связи — пробуем снова через 5 минут."""
+        key = (mal, number)
+        hit = self.titles.get(key)
+        if hit is not None and (hit[1] is None or time.monotonic() < hit[1]):
+            return hit[0]
+        try:
+            js = _get_json(f"{JIKAN_API}/anime/{mal}/episodes/{int(number)}")
+            self.titles[key] = ((((js or {}).get("data") or {}).get("title") or "").strip(), None)
+        except urllib.error.HTTPError as e:
+            self.titles[key] = ("", None if e.code == 404 else time.monotonic() + 300)
+        except Exception:
+            self.titles[key] = ("", time.monotonic() + 300)
+        return self.titles[key][0]
+
+    def _refresh(self, slug):
+        text = None
+        try:
+            hit = yummy_last_watch(firefox_idb("https+++*yumm*", "YummyDB", "animes"), slug)
+            if hit:
+                anime_id, video_id = hit
+                numbers, mal = self._anime(anime_id, video_id)
+                number = numbers.get(video_id, "")
+                title = self._title(mal, number) if mal and re.fullmatch(r"\d+", number) else ""
+                text = episode_text(number, title) or None
+            self.status = ""
+        except Exception as e:                           # нет связи с API — оставим прошлую серию
+            self.status = f"{type(e).__name__}: {e}"[:60]
+        with self.lock:
+            prev = self.now.get(slug, (None, 0.0))[0]
+            self.now[slug] = (text if text or not self.status else prev, time.monotonic())
+            self.busy.discard(slug)
+
+
+ANIME_EPISODES = AnimeEpisodes()
+
+
+def video_channel(track, info):
+    """Вторая строка карточки ролика. У YouTube — канал. У сайта с аниме и кино (канала нет) —
+    серия: на YummyAnime из истории сайта, иначе из заголовка вкладки; не вышло — имя сайта."""
+    if track.get("artist") or not info or not info.get("url") or is_youtube(info.get("url")):
+        return track.get("artist") or ""
+    return (ANIME_EPISODES.get(info["url"]) or clean_video_title(info.get("page") or "")["episode"]
+            or site_name(info["url"]))
+
+
 def as_watching(act, info, track=None):
     """Карточка ролика из браузера: «Смотрит YouTube» вместо «Слушает <приложение>»."""
     act["type"] = 3
@@ -2228,9 +2550,7 @@ def add_video_link(act, info):
 def build_video_activity(track, cfg, thumb=None):
     title, channel = track["title"], track["artist"]
     info = VIDEO_LINKS.get(track)
-    if not channel and info and not is_youtube(info.get("url")):
-        # сайт с аниме/кино: вместо «Firefox» — серия из заголовка вкладки, иначе имя сайта
-        channel = clean_video_title(info.get("page") or "")["episode"] or site_name(info.get("url"))
+    channel = video_channel(track, info)          # без канала — серия или сайт, а не «Firefox»
     act = {
         "type": 3,                    # «Смотрит»
         "status_display_type": 2,     # в списке участников — название ролика
@@ -2940,7 +3260,8 @@ class Worker(threading.Thread):
             file_cover = FILE_COVERS.url_for(track["cover_file"], track.get("cover_hash"))
         key = (track["src"], track["title"], track["artist"], track["playing"], track["plays"], file_cover,
                bool(file_cover) and image_ok(file_cover), self.cfg.get("cover_rev", 0),
-               (bool(VIDEO_LINKS.get(track)), TITLE_POSTERS.get(track)) if is_video(track) else
+               (bool(VIDEO_LINKS.get(track)), TITLE_POSTERS.get(track),
+                video_channel(track, VIDEO_LINKS.get(track))) if is_video(track) else
                bool(YT_MUSIC.get(track)) if self.cfg.get("ytmusic", True) else None)
         start = int(time.time()) - track["time"]
         seeked = (track["length"] > 0 and self.last_start is not None
@@ -3082,7 +3403,7 @@ class Worker(threading.Thread):
             start = int(time.time()) - track["time"]
             vinfo = VIDEO_LINKS.get(track)
             key = (track["src"], track["title"], track["artist"], track["playing"], thumb, bool(vinfo),
-                   TITLE_POSTERS.get(track))
+                   TITLE_POSTERS.get(track), video_channel(track, vinfo))     # серия сменилась — обновить
             seeked = track["length"] > 0 and self.v_start is not None and abs(start - self.v_start) > 3
             if key != self.v_key or seeked:
                 act = build_video_activity(track, self.cfg, thumb)
@@ -3100,7 +3421,8 @@ class Worker(threading.Thread):
                 pv = "превью: загружаю…" if not FILE_COVERS.last_error else f"превью: {FILE_COVERS.last_error[:40]}"
             else:
                 pv = "превью: " + (THUMB_STATUS["error"][:50] or "нет")
-            self.v_note = f"\n👁 Смотрит: {track['title'][:36]} · {pv}"
+            ep = ANIME_EPISODES.note((vinfo or {}).get("url"))
+            self.v_note = f"\n👁 Смотрит: {track['title'][:36]} · {pv}" + (f" · {ep}" if ep else "")
         except Exception as e:
             if self.vipc:
                 self.vipc.close()
