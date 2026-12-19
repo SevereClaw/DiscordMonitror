@@ -589,28 +589,74 @@ def _norm(s):
     return re.sub(r"[^\w]+", " ", s).strip()
 
 
-def find_cover(artist, title, album=""):
+def _within(a, b):
+    """Одно содержит другое целыми словами («lyn» в «lyn inaizumi»); пустое не совпадает ни с чем."""
+    return bool(a and b) and (f" {a} " in f" {b} " or f" {b} " in f" {a} ")
+
+
+def _alphabet(s):
+    return "cyr" if re.search(r"[а-яё]", s) else "lat" if re.search(r"[a-z]", s) else "other"
+
+
+# только явные разделители: «и», «and», «x» бывают частью названия группы («Король и Шут»)
+_ARTIST_SPLIT = re.compile(r"\s*(?:[/&,;・×]|\b(?:feat|ft|featuring)\b\.?)\s*", re.I)
+
+
+def _artist_names(s):
+    """«Lyn / ATLUS Sound Team» → {"lyn / atlus sound team" целиком, "lyn", "atlus sound team"}."""
+    return {n for n in [_norm(s)] + [_norm(p) for p in _ARTIST_SPLIT.split(s or "")] if n}
+
+
+def itunes_pick(res, artist, title, album="", length=0, strict=False):
+    """Подходящий результат поиска iTunes: тот же исполнитель — и тот же альбом, иначе та же песня.
+    Чужого исполнителя не берём: поиск выдаёт и посторонние треки, а раньше без проверки
+    в статус попадал чужой альбом (у Lyn Inaizumi — сборник про Соника, где она лишь «feat.»).
+    strict — имя, записанное другим алфавитом, не прощать (поиск только по названию)."""
+    na, nt, nal = _norm(artist), _norm(title), _norm(album)
+    mine = _artist_names(artist)
+
+    def same_artist(x):
+        if not na:
+            return True
+        theirs = _artist_names(x.get("artistName")) | _artist_names(x.get("collectionArtistName"))
+        if any(_within(a, b) for a in mine for b in theirs):
+            return True
+        if f" {na} " in " " + re.sub(r"[^\w]+", " ", (x.get("trackName") or "").casefold()) + " ":
+            return True                           # «Песня (feat. Исполнитель)»
+        # «Кино» и «Kino»: имя записано другим алфавитом — сравнить нельзя, решает название
+        return not strict and bool(theirs) and all(_alphabet(n) != _alphabet(na) for n in theirs)
+
+    cands = [x for x in res if x.get("artworkUrl100") and same_artist(x)]
+    same_song = [x for x in cands if _within(nt, _norm(x.get("trackName")))]
+    if nal:                                       # тот же альбом (без исполнителя — и та же песня)
+        hit = next((x for x in (cands if na else same_song)
+                    if _within(nal, _norm(x.get("collectionName")))), None)
+        if hit:
+            return hit
+    if length:                                    # сначала та же версия: не концерт и не ремикс
+        same_song.sort(key=lambda x: abs((x.get("trackTimeMillis") or 0) / 1000 - length) > 5)
+    return same_song[0] if same_song else None
+
+
+def itunes_search(term, limit=25):
+    q = urllib.parse.quote(term.strip())
+    with urllib.request.urlopen(
+            f"https://itunes.apple.com/search?term={q}&entity=song&limit={limit}", timeout=5) as r:
+        return json.loads(r.read().decode()).get("results") or []
+
+
+def find_cover(artist, title, album="", length=0):
     """Обложка из iTunes. Если известен альбом — берём трек именно из этого альбома."""
     key = (artist.lower(), title.lower(), album.lower())
     if key in _cover_cache:
         return _cover_cache[key]
     url = None
     try:
-        q = urllib.parse.quote(f"{artist} {title}".strip())
-        with urllib.request.urlopen(
-                f"https://itunes.apple.com/search?term={q}&entity=song&limit=15", timeout=5) as r:
-            res = [x for x in (json.loads(r.read().decode()).get("results") or [])
-                   if x.get("artworkUrl100")]
-        alb, tit = _norm(album), _norm(title)
-        best = None
-        if alb:                                   # тот же альбом
-            best = next((x for x in res if alb and (alb in _norm(x.get("collectionName"))
-                                                    or _norm(x.get("collectionName")) in alb)), None)
-        if not best and tit:                      # то же название песни
-            best = next((x for x in res if tit and (tit in _norm(x.get("trackName"))
-                                                    or _norm(x.get("trackName")) in tit)), None)
-        if not best and not alb and res:
-            best = res[0]
+        best = itunes_pick(itunes_search(f"{artist} {title}"), artist, title, album, length)
+        if not best and artist.strip() and title.strip():
+            # iTunes ищет все слова сразу: «Lyn Inaizumi Last Surprise» не находит песню,
+            # записанную на «Lyn». Тогда ищем по одному названию и сверяем исполнителя.
+            best = itunes_pick(itunes_search(title), artist, title, album, length, strict=True)
         if best:
             url = best["artworkUrl100"].replace("100x100bb", "512x512bb").replace("100x100", "512x512")
     except Exception:
@@ -1185,7 +1231,8 @@ def build_activity(track, cfg, lyric=None):
                 and not track.get("pirate"))           # фильм — не песня: в iTunes-музыке не ищем
 
     def web():
-        c = find_cover(track["artist"], track["title"], track.get("album") or "") if want_web else None
+        c = (find_cover(track["artist"], track["title"], track.get("album") or "", track.get("length") or 0)
+             if want_web else None)
         return c if c and image_ok(c) else None
 
     def from_file():
