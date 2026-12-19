@@ -29,6 +29,9 @@ one = [tabs[0], ("Наруто: Ураганные хроники 120 серия
 check("плеер с чужим названием — единственный видеосайт", vd.match_tab("Kodik Player", "", one, H), one[1][1])
 check("скрытый сайт открыт — не гадаем",
       vd.match_tab("Kodik Player", "", one + [("x", "https://rt.pornhub.com/view")], H), None)
+jo = [("YouTube", "https://www.youtube.com/"),
+      ("Невероятные приключения ДжоДжо / JoJo no Kimyou na Bouken смотреть онлайн", "https://old.yummyani.me/catalog/item/jojo")]
+check("падежи не мешают найти вкладку", vd.match_tab("Невероятное приключение ДжоДжо", "", jo, H), jo[1][1])
 check("название сайта Rutube", vd.site_name("https://rutube.ru/video/abc/"), "Rutube")
 check("название сайта Jut.su", vd.site_name("https://jut.su/x"), "Jut.su")
 check("незнакомый сайт — адресом", vd.site_name("https://www.anime-sama.fr/x"), "anime-sama.fr")

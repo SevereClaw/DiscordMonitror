@@ -1343,7 +1343,8 @@ _TAB_STOP = {"смотреть", "онлайн", "online", "бесплатно",
 
 
 def _tab_words(s):
-    return {w for w in _WORD.findall(_norm_t(s)) if w not in _TAB_STOP}
+    """Слова заголовка по первым 5 буквам: «Невероятное приключение» = «Невероятные приключения»."""
+    return {w[:5] for w in _WORD.findall(_norm_t(s).replace("ё", "е")) if w not in _TAB_STOP}
 
 
 def video_site(host):
@@ -1474,7 +1475,9 @@ class VideoLinks:
         if info.get("url"):
             m = _YT_ID.search(info["url"])
             vid = m.group(1) if m else None
-        if not info and not pirate and not (app == "Firefox" and info_tabs_hidden(_HIDDEN_NOW)):
+        # YouTube всегда сообщает канал. Нет канала — ролик с другого сайта (пиратского, аниме…):
+        # «похожий» ролик на YouTube был бы враньём («Смотрит YouTube» с чужим превью).
+        if not info and not pirate and channel and not (app == "Firefox" and info_tabs_hidden(_HIDDEN_NOW)):
             try:
                 vid = youtube_search(title, channel)
                 if vid:
