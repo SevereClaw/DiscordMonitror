@@ -2865,6 +2865,10 @@ class AnimeEpisodes:
         shiki = (self._cached(url)[1] or {}).get("shiki")
         return f"{SHIKI}/animes/{shiki}" if shiki else ""
 
+    def shiki_id(self, url):
+        """id аниме на Shikimori или 0."""
+        return (self._cached(url)[1] or {}).get("shiki") or 0
+
     def note(self, url):
         """Для строки состояния в окне: нашлась ли серия и почему нет."""
         slug = yummy_slug(url)
@@ -3143,6 +3147,53 @@ def watched_episode(track, info):
         if c["episode"] and c["title"]:
             return c["title"], c["episode"]
     return None
+
+
+# ── «Смотрю» для сайта: CyberSite на этом же компьютере читает файл и дополняет список с Shikimori ──
+WATCHING_PATH = os.path.join(CFG_DIR, "watching.json")
+WATCHING_MAX = 200
+
+
+def episode_parts(episode):
+    """«5» или «2 сезон · 5 серия» → (сезон, серия); неизвестное — 0."""
+    s = str(episode or "")
+    season = re.search(r"(\d+)\s*сезон", s)
+    ep = re.search(r"(\d+)(?:\.\d+)?\s*серия", s) or re.fullmatch(r"\s*(\d+)(?:\.\d+)?\s*", s)
+    return int(season.group(1)) if season else 0, int(ep.group(1)) if ep else 0
+
+
+def note_watching(anime, episode, shiki=0, ts=None, path=None):
+    """Записывает засчитанную серию в watching.json: какое аниме смотрю и на какой серии.
+    Номер не уменьшается (пересмотрел старую серию), кроме первой — значит, начал заново."""
+    path = path or WATCHING_PATH
+    season, ep = episode_parts(episode)
+    anime = (anime or "").strip()
+    if not anime or not ep:
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            old = json.load(f).get("list") or []
+    except (OSError, ValueError, AttributeError):
+        old = []                                     # файла ещё нет или он испорчен — начинаем заново
+    ident = (anime.casefold(), season)
+
+    def same(x):
+        if shiki and x.get("shiki"):
+            return x["shiki"] == shiki
+        return (str(x.get("title") or "").casefold(), x.get("season") or 0) == ident
+
+    old = [x for x in old if isinstance(x, dict)]
+    prev = next((x for x in old if same(x)), {})
+    item = {"title": anime, "season": season, "shiki": shiki or prev.get("shiki") or 0,
+            "ep": ep if ep == 1 else max(ep, int(prev.get("ep") or 0)),
+            "ts": int(time.time() if ts is None else ts)}
+    items = [item] + [x for x in old if not same(x)]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"version": 1, "list": items[:WATCHING_MAX]}, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)                            # CyberSite не прочитает файл наполовину
+    return True
 
 
 def episode_needed(length):
@@ -3872,6 +3923,11 @@ class Worker(threading.Thread):
             e["logged"] = True
             if self.history:
                 self.history.add_episode(ep[0], ep[1], site_name(info["url"]), e["watched"], e["started"])
+            if not self.hidden:            # невидимка — на сайт тоже не попадает
+                try:
+                    note_watching(ep[0], ep[1], ANIME_EPISODES.shiki_id(info["url"]))
+                except OSError:
+                    pass                   # файл занят или диск полон — статус важнее
 
     def tick(self):
         self.tick_vpn()

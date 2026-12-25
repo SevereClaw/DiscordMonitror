@@ -121,7 +121,8 @@ check("старая база: музыка считается", hc.totals(since,
 # рабочий поток: серия засчитывается после половины (часы подкручиваем)
 clock = [1000.0]
 real_mono, vd.time.monotonic = vd.time.monotonic, lambda: clock[0]
-fake = types.SimpleNamespace(ep_play=None, history=hb)
+fake = types.SimpleNamespace(ep_play=None, history=hb, hidden=False)
+vd.ANIME_EPISODES.about["neveroyatnye-priklyucheniya-dzhodzho-1"] = ({"shiki": 14719, "total": 26}, 0.0)
 vd.VIDEO_LINKS.cache[(JOJO, "")] = {"url": URL, "src": "вкладка Firefox", "page": "x"}
 before = hb.anime_stats(0)[0]
 for i in range(130):                                                   # 130 × 5 с = 650 с
@@ -135,6 +136,43 @@ for i in range(200):
     clock[0] += 5
     vd.Worker.account_episode(fake, ff)
 check("та же серия — один раз", len(hb._q("SELECT * FROM episodes")), 2)
+
+
+# ── «Смотрю» для сайта: watching.json, его читает CyberSite ──
+def watching():
+    import json
+    try:
+        with open(vd.WATCHING_PATH, encoding="utf-8") as f:
+            return [(x["title"], x["season"], x["ep"], x["shiki"]) for x in json.load(f)["list"]]
+    except FileNotFoundError:
+        return []
+
+
+check("засчитанная серия — в файле для сайта", watching(), [(JOJO, 0, 5, 14719)])
+vd.ANIME_EPISODES.ep["neveroyatnye-priklyucheniya-dzhodzho-1"] = (JOJO, "6")
+fake.hidden = True
+for i in range(200):
+    clock[0] += 5
+    vd.ANIME_EPISODES.now["neveroyatnye-priklyucheniya-dzhodzho-1"] = ("6 серия из 26", clock[0])
+    vd.Worker.account_episode(fake, ff)
+check("невидимка: в истории есть", len(hb._q("SELECT * FROM episodes")), 3)
+check("невидимка: на сайт не попало", watching(), [(JOJO, 0, 5, 14719)])
+fake.hidden = False
+check("серия и сезон", [vd.episode_parts(x) for x in ("5", "2 сезон · 5 серия", "12 серия", "2 сезон", "", "13.5")],
+      [(0, 5), (2, 5), (0, 12), (2, 0), (0, 0), (0, 13)])
+vd.note_watching("Магическая битва", "2 сезон · 5 серия")
+vd.note_watching("Магическая битва", "1 сезон · 3 серия")
+check("сезоны — отдельно, новое сверху", watching(),
+      [("Магическая битва", 1, 3, 0), ("Магическая битва", 2, 5, 0), (JOJO, 0, 5, 14719)])
+vd.note_watching(JOJO, "3", 14719)
+check("пересмотрел старую — номер не падает", watching()[0], (JOJO, 0, 5, 14719))
+vd.note_watching(JOJO, "1", 14719)
+check("первая серия — начал заново", watching()[0], (JOJO, 0, 1, 14719))
+check("без номера серии — не пишем", vd.note_watching("Фильм", "2 сезон"), False)
+with open(vd.WATCHING_PATH, "w", encoding="utf-8") as f:
+    f.write("{оборвано")
+vd.note_watching(JOJO, "7", 14719)
+check("испорченный файл — заново", watching(), [(JOJO, 0, 7, 14719)])
 vd.time.monotonic = real_mono
 
 # ── копирование ──
